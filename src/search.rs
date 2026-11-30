@@ -693,6 +693,11 @@ impl Searcher {
     }
 
     pub async fn fetch_one_page(&self, raw_url: &str) -> Value {
+        self.fetch_page_clipped(raw_url, 8000).await
+    }
+
+    /// Like `fetch_one_page`, returning up to `max_chars` of extracted text.
+    pub async fn fetch_page_clipped(&self, raw_url: &str, max_chars: usize) -> Value {
         let res = self.fetcher.get(raw_url, GetOpts::default()).await;
         if res.robots_skipped {
             return json!({
@@ -737,8 +742,8 @@ impl Searcher {
         {
             ts.record_fetch_verdict(&res.final_url, verdict);
         }
-        let truncated = chars > 8000;
-        let clipped: String = text.chars().take(8000).collect();
+        let truncated = chars > max_chars;
+        let clipped: String = text.chars().take(max_chars).collect();
         json!({
             "url": raw_url,
             "final_url": res.final_url,

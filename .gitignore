@@ -20,3 +20,8 @@ stage1_rs/
 bench/
 registry.pending.yaml
 data/scout_queue.txt
+
+# Agent prototype: local venv, caches, in-progress benchmark output
+agent/.venv/
+agent/__pycache__/
+agent/results/
