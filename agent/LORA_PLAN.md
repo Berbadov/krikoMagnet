@@ -50,12 +50,12 @@ blocks, so injected caches behave like full-attention RAG.
 Hold out every library and version that appears in GitChameleon, to avoid contamination.
 
 **Training**
-* Base: `ibm-granite/granite-4.2-3b` (bf16), and then the 8B.
+* Base: `ibm-granite/granite-4.2-3b` (bf16).
 * LoRA r=16, α=32, dropout 0.05, on `q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj`.
 * Custom 4D attention mask per example: block-diagonal over chunks, causal elsewhere. Chunk
   positions are offset as at inference, so RoPE matches the KV-shift path.
 * Thinking off (to match the fast path), lr 1e-4 cosine, 2 epochs, seq 4k, packed.
-* 3B: one A100/H100 for about 6–10 h. 8B: about 1 day. QLoRA also fits a 24 GB card at
+* 3B: one A100/H100 for about 6–10 h. QLoRA also fits a 24 GB card at
   roughly 2× the time.
 * Stack: `transformers` + `peft`. Pass a custom `attention_mask` of shape
   (B, 1, T, T); flash-attention 2 can't take arbitrary masks, so use SDPA.

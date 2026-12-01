@@ -340,6 +340,8 @@ impl DocsIndex {
                 }
             }
             if s > 0.0 {
+                // canonical, shallow names first: `numpy.prod` before `numpy.ma.MaskedArray.prod`
+                s += 1.5 / parts.len() as f64;
                 // the page's own text relevance breaks ties between same-name objects
                 s += 0.15 * doc_score.get(&o.doc).copied().unwrap_or(0.0);
                 hits.push(DocHit {
@@ -458,7 +460,15 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
             continue;
         }
         if low.contains('.') {
-            dotted.push(low.trim_start_matches('.').to_string());
+            let mut d = low.trim_start_matches('.').to_string();
+            // alias prefix -> import name: `np.prod` -> `numpy.prod`, `sklearn.x` stays.
+            // The import name is the first package name without a dash (scikit-learn -> sklearn).
+            if let (Some((head, rest)), Some(import)) = (d.split_once('.'), names.iter().find(|n| !n.contains('-'))) {
+                if is_name(head) && head != import {
+                    d = format!("{import}.{rest}");
+                }
+            }
+            dotted.push(d);
             for part in low.split('.') {
                 if part.len() >= 3 && !is_name(part) {
                     terms.push(part.to_string());
@@ -580,6 +590,18 @@ mod tests {
         let b = DocsIndex::parse(NEW, "https://librosa.org/doc/latest/").unwrap();
         let q = parse_query("librosa estimate fundamental frequency pyin", &["librosa".into()]);
         assert_eq!(b.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title, "librosa.pyin");
+    }
+
+    #[test]
+    fn aliases_map_to_package_root_and_shallow_names_win() {
+        let js = r#"Search.setIndex({docnames:["a","b","c"],objects:{"numpy":{prod:[0,1,1,""]},"numpy.ma.MaskedArray":{prod:[1,2,1,""]},"numpy.matrix":{prod:[2,2,1,""]}},objnames:{"1":["py","function","Python function"],"2":["py","method","Python method"]},terms:{prod:[0,1,2]},titles:["numpy.prod","ma","matrix"],titleterms:{}})"#;
+        let idx = DocsIndex::parse(js, "https://numpy.org/doc/1.21/").unwrap();
+        let names = vec!["numpy".to_string(), "np".to_string()];
+        let q = parse_query("numpy==1.21.0 np.prod", &names);
+        assert_eq!(q.dotted, vec!["numpy.prod"]);
+        assert_eq!(idx.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title, "numpy.prod");
+        let q = parse_query("numpy==1.21.0 product of array prod", &names);
+        assert_eq!(idx.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title, "numpy.prod");
     }
 
     #[test]

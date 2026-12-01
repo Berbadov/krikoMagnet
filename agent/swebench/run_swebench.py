@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 REPO_CACHE = os.environ.get("SWE_REPOS", os.path.expanduser("~/swe_repos"))
 LLM_URL = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:8080/v1")
-LLM_MODEL = os.environ.get("LLM_MODEL", "granite-4.2-8b")
+LLM_MODEL = os.environ.get("LLM_MODEL", "granite-4.2-3b")
 LLM_KEY = os.environ.get("LLM_API_KEY", "none")
 
 # repo -> package name Magnet's docs sites answer for

@@ -22,14 +22,13 @@ scores them by running each repo's tests in Docker.
 
 ```bash
 # 1. Model server (any OpenAI-compatible endpoint; llama.cpp shown)
-llama-server -m granite-4.2-8b-Q4_K_M.gguf -c 32768 -ngl 99 --jinja --port 8080
-#   (3B: granite-4.2-3b-Q4_K_M.gguf. 30B if you have ~24 GB VRAM: granite-4.2-30b)
+llama-server -m granite-4.2-3b-Q4_K_M.gguf -c 32768 -ngl 99 --jinja --port 8080
 
 # 2. Magnet (repo root): cargo build --release ; the agent starts `magnet serve` itself
 cd agent && . .venv/bin/activate && pip install datasets
 
 # 3. Predictions: with Magnet, and the no-docs ablation
-export LLM_BASE_URL=http://127.0.0.1:8080/v1 LLM_MODEL=granite-4.2-8b
+export LLM_BASE_URL=http://127.0.0.1:8080/v1 LLM_MODEL=granite-4.2-3b
 python swebench/run_swebench.py --out preds_magnet.jsonl
 python swebench/run_swebench.py --out preds_nomagnet.jsonl --no-magnet
 #   add --thinking to let Granite reason first (slower, usually better)
@@ -49,7 +48,7 @@ documentation was used, the attempts and errors, and the time taken.
 ## What to expect and what to compare
 
 * Report **% resolved** for `magnet` vs `nomagnet` on the same instances, for the same model.
-  That difference is Magnet's effect. Also compare the 3B against the 8B.
+  That difference is Magnet's effect.
 * For reference, small open models in Agentless-style pipelines score in the single digits to
   low teens of percent on Lite. Large frontier agents score far higher. Don't expect a 3B to
   compete with those; the question is whether retrieval moves it.
@@ -63,6 +62,6 @@ documentation was used, the attempts and errors, and the time taken.
 
 ## Knobs worth trying
 
-* `--thinking` on the 8B.
+* `--thinking` (Granite reasons before editing: slower, often better).
 * `--attempts 5`.
 * Raise the context budget in `code_context` (`budget_lines`) if you have context to spare.

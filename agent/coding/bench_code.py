@@ -15,7 +15,7 @@ from collections import defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAW = os.path.join(HERE, "results", "raw")
 DEFAULT = ("granite4.2-3b:closed,granite4.2-3b:rag_text,granite4.2-3b:rag_kv,granite4.2-3b:agent,"
-           "granite4.2-3b:oracle,granite4.2-8b:closed")
+           "granite4.2-3b:oracle")
 
 
 def sample(n: int, seed: int = 11) -> list[dict]:

@@ -1,5 +1,82 @@
 # Small model + heavy retrieval (Magnet agent prototype)
 
+There are two experiments here:
+
+1. **Coding** (newer): Granite 4.2 3B + Magnet's version-pinned API docs, KV-cache injection, and
+   an API-check/repair loop, on GitChameleon 2.0. See [Coding](#coding-granite-42-3b--magnet-docs) below
+   and [coding/results/REPORT.md](coding/results/REPORT.md).
+2. **Knowledge QA** (first): Gemma-2 2B + Magnet against 7B/14B models answering from memory.
+
+Also here:
+* the [SWE-bench Lite harness](swebench/README.md), for you to run on a GPU box;
+* the [trained LoRA retrieval-adapter plan](LORA_PLAN.md).
+
+## Coding: Granite 4.2 3B + Magnet docs
+
+**Setup.** [GitChameleon 2.0](https://huggingface.co/datasets/cabbage972/GitChameleon-2.0)
+pins every problem to a library version (e.g. `scipy==1.9.2`) and checks it with a hidden test.
+* 100 problems, seeded and stratified across 16 libraries.
+* Each runs in its own uv venv; 247 of 251 candidate problems pass their reference solution here.
+* Granite 4.2 3B Q4_K_M on CPU, greedy decoding, thinking off. Thinking costs 500+ tokens,
+  about 70 s per problem on this 4-core box.
+
+| System | pass@1 (n=100) | Δ vs no docs, paired 95% CI | tokens run through the model before the 1st output token | median TTFT |
+|---|---|---|---|---|
+| 3B, no docs | 34% | – | 161 | 1.8 s |
+| 3B + Magnet docs as prompt text | 31% | −3 [−13, +7] | 1128 | 14.3 s |
+| 3B + Magnet docs as **KV-cache injection** | 34% | 0 [−10, +9] | **156** | 16.1 s cold / **2.4 s warm** |
+| 3B + docs + **API check & repair** | 34% | 0 [−11, +10] | 1128 | 14.3 s |
+| 3B + the benchmark's *own* doc pages (oracle) | 31% | −3 [−13, +7] | 1068 | 14.1 s |
+
+**What it means**
+* **Docs don't make a 3B write better version-specific code.** That includes perfect docs:
+  the oracle condition, using the benchmark authors' own doc links, also scores 31%. Magnet
+  retrieval is not the limit. Its docs matched the benchmark's doc pages for 62/100 problems,
+  and named the reference solution's API in 62/79 checkable contexts. The limit is a
+  non-thinking 3B turning docs into code.
+* **Docs shift *which* problems are solved, not how many.**
+  * They help: librosa (0% → 20–27%), scipy, scikit-learn, tornado.
+  * They hurt: sympy, flask, numpy, pytest, where the model already knew the API and the docs
+    distracted it.
+  * Wrong-attribute errors roughly double with docs (9 → 17), partly because sympy and librosa
+    publish only "latest" docs, not per-version ones.
+* **KV-cache injection works at the layer level, with no accuracy loss.** On identical chunks
+  and tokens it scored 34% vs 31% for text (85/100 identical pass/fail). It runs 7× fewer
+  tokens through the model per query, and warm time-to-first-token is 2.4 s vs 14.3 s. The
+  price is storage: **82 KB of K/V per context token** against ~4 bytes of text. Cold, it is no
+  faster, since every chunk must be encoded once.
+* **The API checker is precise but rarely enough.** It inspects the code against the
+  *installed* version: imports, attribute chains, keyword arguments. It never uses the hidden
+  test. It flagged 27/100 drafts, e.g. "`flask.send_file()` has no keyword argument
+  `filename` in this version; its signature is …". One repair turned 3 failures into passes
+  and broke none.
+
+**What would move the number** (in order of expected impact):
+1. Thinking on.
+2. Execution feedback: let the model write and run its own small test, not just the static check.
+3. More repair rounds.
+4. The trained adapter in [LORA_PLAN.md](LORA_PLAN.md), which targets "prefer the retrieved
+   API over memory" directly.
+
+**Magnet changes for coding** (in `src/docs.rs`, `registry.yaml`):
+* A new `sphinx_index` adapter. It reads each library's static Sphinx `searchindex.js` for the
+  *exact pinned version* (`scipy==1.9.2 …` → docs.scipy.org/doc/scipy-1.9.2/). It ranks
+  pages and API objects by stems, camelCase/snake_case words and dotted names, and maps
+  aliases (`np.prod` → `numpy.prod`). There is no search API and robots.txt is respected.
+* 20 library doc sites; queries naming a package route only to docs and code sources.
+
+**Known issue:** process memory grows by about 0.7 GB per problem when reranking large doc
+pages. I suspect the ONNX runtime's memory arena in the fastembed rerankers (it keeps
+buffers per input shape). The oracle run was restarted in chunks to stay under 15 GB. For
+long-running use, cap the passage length or disable the CPU memory arena.
+
+Run: `python -m coding.gitchameleon build-envs && python -m coding.gitchameleon validate`,
+then `python -m coding.bench_code --n 100` and `python -m coding.report_code`.
+
+---
+
+## Knowledge QA: Gemma-2 2B + Magnet
+
 **Question:** can a 2B model that leans on Kriko Magnet answer factual questions as
 well as much bigger models answering from memory?
 

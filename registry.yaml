@@ -685,8 +685,8 @@ sites:
     region: global
     priority: 50
     timeout_s: 20
-    library: pillow
-    aliases: [pil]
+    library: PIL
+    aliases: [pillow]
     methods:
       - type: sphinx_index
         urls:

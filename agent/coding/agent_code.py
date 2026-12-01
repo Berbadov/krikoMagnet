@@ -35,7 +35,7 @@ from coding import gitchameleon as gc  # noqa: E402
 from coding.kvrag import KVEngine  # noqa: E402
 
 MODELS_DIR = os.environ.get("MODELS_DIR", "/home/user/models")
-MODELS = {"granite4.2-3b": "granite-4.2-3b-Q4_K_M.gguf", "granite4.2-8b": "granite-4.2-8b-Q4_K_M.gguf"}
+MODELS = {"granite4.2-3b": "granite-4.2-3b-Q4_K_M.gguf"}
 MARK = "⁣DOCS⁣"
 CACHE = os.path.join(HERE, "results", "retrieval_cache.jsonl")
 
@@ -127,7 +127,8 @@ def llm_api_guess(engine: KVEngine, prompter: Prompter, p: dict) -> list[str]:
     pre, tail = prompter.split(ask)
     engine.set_prefix(pre)
     r = engine.answer_text([NO_DOCS], tail, max_tokens=48)
-    names = re.findall(r"[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)+", r["text"])
+    names = [n for n in re.findall(r"[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)+", r["text"])
+             if n != "package.module.name"]  # the model sometimes echoes the example
     return names[:3], r
 
 
