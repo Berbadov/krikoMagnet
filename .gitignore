@@ -23,4 +23,4 @@ data/scout_queue.txt
 
 # Agent prototype: local venv, caches
 agent/.venv/
-agent/__pycache__/
+__pycache__/
