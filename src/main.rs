@@ -1,5 +1,6 @@
 mod confidence;
 mod discover;
+mod docs;
 mod extract;
 mod http;
 mod index;

@@ -49,6 +49,38 @@ pub struct Site {
     pub index_max_age_days: Option<u64>,
     pub index_max_children: Option<usize>,
     pub methods: Vec<Method>,
+    /// Documentation sites: the package this site documents (`scipy`). A query
+    /// naming it (`scipy`, `scipy==1.9.2`) routes here regardless of topic.
+    pub library: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+impl Site {
+    /// Package names (library + aliases) this documentation site answers for.
+    pub fn library_names(&self) -> Vec<String> {
+        self.library
+            .iter()
+            .chain(self.aliases.iter())
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
+    }
+}
+
+/// Library names a query mentions, bare or pinned (`scipy`, `scipy==1.9.2`).
+pub fn query_libraries(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|t| {
+            let t = t.split("==").next().unwrap_or(t);
+            t.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -86,6 +118,7 @@ pub struct Plan {
 
 const VALID_METHODS: &[&str] = &[
     "search",
+    "sphinx_index",
     "sitemap",
     "rss",
     "api",
@@ -561,8 +594,18 @@ pub fn plan_sites(
     let recall_query = topics.contains("recalls") || is_recall_query(query);
 
     let mut scored: Vec<(f64, &Site)> = Vec::new();
+    let libs = query_libraries(query);
+    let mut lib_routed = false;
     for site in &reg.sites {
         if (site.id == "cpsc" || site.id == "guvensizurun") && !recall_query {
+            continue;
+        }
+        if site.library.is_some() {
+            // documentation sites are chosen only by naming their package
+            if site.library_names().iter().any(|n| libs.contains(n)) {
+                scored.push((10_000.0 + site.priority.unwrap_or(0.0), site));
+                lib_routed = true;
+            }
             continue;
         }
         let overlap = site
@@ -612,6 +655,11 @@ pub fn plan_sites(
         }
     }
 
+    if lib_routed {
+        // a query naming a documented package is a docs/code query: keep the docs
+        // plus code-capable sites (Stack Overflow), not encyclopedia/paper sources
+        scored.retain(|(_, s)| s.library.is_some() || s.topics.iter().any(|t| t == "code"));
+    }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
     let selected: Vec<Site> = scored
         .into_iter()
@@ -632,6 +680,30 @@ pub fn plan_sites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_pins_route_to_docs_sites_only() {
+        let reg: Registry = serde_yaml::from_str(
+            r#"
+version: 1
+sites:
+  - {id: docs-scipy, name: SciPy, domain: docs.scipy.org, topics: [docs, code], language: en, library: scipy,
+     methods: [{type: sphinx_index, urls: ["https://docs.scipy.org/doc/scipy-{version}/"]}]}
+  - {id: docs-sklearn, name: sklearn, domain: scikit-learn.org, topics: [docs, code], language: en,
+     library: scikit-learn, aliases: [sklearn], methods: [{type: sphinx_index, urls: ["https://scikit-learn.org/stable/"]}]}
+  - {id: so, name: SO, domain: api.stackexchange.com, topics: [general, code], language: en, methods: [{type: json_search}]}
+  - {id: wiki, name: Wiki, domain: en.wikipedia.org, topics: [general], language: en, methods: [{type: json_search}]}
+"#,
+        )
+        .unwrap();
+        let ranks = HashMap::new();
+        let p = plan_sites("scipy==1.9.2 weighted minkowski distance", &reg, &ranks, 6);
+        assert_eq!(p.sites, vec!["docs-scipy", "so"]);
+        let p = plan_sites("sklearn FastICA whiten", &reg, &ranks, 6);
+        assert_eq!(p.sites[0], "docs-sklearn");
+        let p = plan_sites("who was the first person on the moon", &reg, &ranks, 6);
+        assert!(!p.sites.iter().any(|s| s.starts_with("docs-")));
+    }
 
     #[test]
     fn planner_routes_turkish_and_general_queries() {

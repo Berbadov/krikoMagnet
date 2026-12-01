@@ -983,6 +983,7 @@ pub async fn run_site(
             "api" => run_api(site, method, query, fetcher).await,
             "json_search" => run_json_search(site, method, query, fetcher).await,
             "url_pattern" => run_url_pattern(site, method, query),
+            "sphinx_index" => run_sphinx_index(site, method, query, fetcher).await,
             _ => continue,
         };
         let has_cands = !outcome.candidates.is_empty();
@@ -1511,6 +1512,76 @@ async fn run_json_search(
     }
 }
 
+/// Version-exact docs search: fetch the doc root's Sphinx `searchindex.js`
+/// (first root template that serves one) and rank pages and API objects.
+async fn run_sphinx_index(site: &Site, method: &Method, query: &str, fetcher: &Fetcher) -> AdapterOutcome {
+    let names = site.library_names();
+    let q = crate::docs::parse_query(query, &names);
+    let mut out = AdapterOutcome {
+        site: site.id.clone(),
+        method: "sphinx_index".into(),
+        status: "no-results".into(),
+        candidates: Vec::new(),
+        fetched: 0,
+        error: None,
+    };
+    if q.terms.is_empty() && q.dotted.is_empty() {
+        return out;
+    }
+    let link = method.url_template.as_deref().unwrap_or("{root}{docname}.html");
+    let k = method.max_results.unwrap_or(8);
+    for root in crate::docs::roots(&method.urls, q.version.as_deref()) {
+        let idx = match crate::docs::cached(&root) {
+            Some(i) => i,
+            None => {
+                let res = fetcher.get(&format!("{root}searchindex.js"), GetOpts::default()).await;
+                out.fetched += 1;
+                if res.robots_skipped {
+                    out.status = "robots-denied".into();
+                    continue;
+                }
+                if !res.ok() {
+                    continue;
+                }
+                let (text, r) = (res.text, root.clone());
+                let parsed = tokio::task::spawn_blocking(move || crate::docs::DocsIndex::parse(&text, &r))
+                    .await
+                    .ok()
+                    .flatten();
+                match parsed {
+                    Some(i) => crate::docs::remember(i),
+                    None => {
+                        out.error = Some(format!("unparseable searchindex.js at {root}"));
+                        continue;
+                    }
+                }
+            }
+        };
+        let hits = idx.search(&q.terms, &q.dotted, k, link);
+        if hits.is_empty() {
+            continue;
+        }
+        let top = hits[0].score.max(1e-9);
+        out.candidates = hits
+            .into_iter()
+            .map(|h| Candidate {
+                url: h.url,
+                title: h.title,
+                snippet: h.snippet,
+                published: None,
+                source: site.id.clone(),
+                method: "sphinx_index".into(),
+                // normalised so a docs hit competes with other adapters' 0..1 scores
+                score: h.score / top,
+                body: String::new(),
+            })
+            .collect();
+        out.status = "ok".into();
+        break;
+    }
+    out
+}
+
 fn run_url_pattern(site: &Site, method: &Method, query: &str) -> AdapterOutcome {
     let terms = query_terms(query, false);
     if let Some(limit) = method.max_query_terms
@@ -1894,7 +1965,10 @@ pub async fn discover(
             })
             .collect()
     };
-    if index_hits < 3 {
+    // docs-routed queries (a package was named) keep the planner's docs + code
+    // sites; padding with encyclopedia/paper sources only adds noise there
+    let docs_routed = live_sites.iter().any(|s| s.library.is_some());
+    if index_hits < 3 && !docs_routed {
         for s in live_pool {
             if s.topics.iter().any(|t| t == "general")
                 && !live_sites.iter().any(|x| x.id == s.id)
@@ -2319,6 +2393,8 @@ mod tests {
             timeout_s: None,
             index_max_age_days: None,
             index_max_children: None,
+            library: None,
+            aliases: Vec::new(),
             methods: vec![Method {
                 kind: "json_search".into(),
                 url: Some("https://api.example.test/search?q={query}&limit=10".into()),
@@ -2360,6 +2436,8 @@ mod tests {
             timeout_s: None,
             index_max_age_days: None,
             index_max_children: None,
+            library: None,
+            aliases: Vec::new(),
             methods: vec![Method {
                 kind: "search".into(),
                 url: Some("https://example.com/search?q={query}".into()),
@@ -2421,6 +2499,8 @@ mod tests {
                 timeout_s: None,
                 index_max_age_days: None,
                 index_max_children: None,
+                library: None,
+                aliases: Vec::new(),
                 methods: vec![Method {
                     kind: "sitemap".into(),
                     url: Some("https://plato.stanford.edu/sitemap.xml".into()),
