@@ -726,6 +726,69 @@ sites:
           - "https://librosa.org/doc/latest/"
         max_results: 8
 
+  - id: docs-sphinx
+    name: Sphinx docs
+    domain: www.sphinx-doc.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: sphinx
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://www.sphinx-doc.org/en/{minor}.x/"
+          - "https://www.sphinx-doc.org/en/master/"
+        max_results: 8
+
+  - id: docs-requests
+    name: Requests docs
+    domain: requests.readthedocs.io
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: requests
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://requests.readthedocs.io/en/latest/"
+        max_results: 8
+
+  - id: docs-xarray
+    name: xarray docs
+    domain: docs.xarray.dev
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: xarray
+    aliases: [xr]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://docs.xarray.dev/en/v{version}/"
+          - "https://docs.xarray.dev/en/stable/"
+        max_results: 8
+
+  - id: docs-pylint
+    name: Pylint docs
+    domain: pylint.readthedocs.io
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: pylint
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://pylint.readthedocs.io/en/latest/"
+        max_results: 8
+
 open_web:
   # Best-effort open-web fallback, used only when the registry returns nothing.
   # The Common Crawl index maps URL patterns, not page text, so it can only
