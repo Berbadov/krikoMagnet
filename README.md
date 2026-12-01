@@ -28,12 +28,18 @@ Rewritten as a single minimal Rust binary (`magnet`) with Bun TypeScript tooling
    per host + `Crawl-delay`, conditional GET, `Retry-After` backoff, pure-Rust
    Readability + SSR/JSON-LD prose extraction, and SQLite WAL caches.
 5. **Serve & MCP** ([src/main.rs](src/main.rs), [src/server.rs](src/server.rs)) —
-   CLI, Axum HTTP server (`POST /search`, `GET /health`, `GET /metrics`,
+   CLI, Axum HTTP server (`POST /search`, `POST /fetch`, `GET /health`, `GET /metrics`,
    `POST /cache/clear-queries`, `POST /learn`, `GET /learn/stats`), and stdio
    MCP server (`magnet_search`, `magnet_fetch`, `magnet_health`).
 6. **Learn** ([src/learn.rs](src/learn.rs)) — anonymous, k-gated aggregates
    about products and sources improve ranking and grow the index; see
    [Learning and privacy](#learning-and-privacy).
+
+## Small-model agent prototype
+
+[agent/](agent/README.md) pairs a 2B model (CPU, 1.7 GB) with Magnet retrieval. On PopQA and
+NQ-open it beats 7B and 14B models answering from memory by 18–20 points. Benchmarks
+and caveats are in [agent/README.md](agent/README.md).
 
 ## Quick Start
 

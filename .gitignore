@@ -21,7 +21,6 @@ bench/
 registry.pending.yaml
 data/scout_queue.txt
 
-# Agent prototype: local venv, caches, in-progress benchmark output
+# Agent prototype: local venv, caches
 agent/.venv/
 agent/__pycache__/
-agent/results/
