@@ -6,6 +6,7 @@ All of this runs on CPU with small models (bge-small 33M, MiniLM-L6 22M), so the
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -100,8 +101,9 @@ class Reranker:
         from fastembed import TextEmbedding
         from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-        self.embed = TextEmbedding(dense)
-        self.cross = TextCrossEncoder(cross)
+        threads = int(os.environ["RERANK_THREADS"]) if os.environ.get("RERANK_THREADS") else None
+        self.embed = TextEmbedding(dense, threads=threads)
+        self.cross = TextCrossEncoder(cross, threads=threads)
 
     def rank(self, question: str, passages: list[Passage], top: int = 6,
              prefilter: int = 80, shortlist: int = 24) -> tuple[list[Passage], dict]:

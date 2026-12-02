@@ -52,11 +52,53 @@ pins every problem to a library version (e.g. `scipy==1.9.2`) and checks it with
   and broke none.
 
 **What would move the number** (in order of expected impact):
-1. Thinking on.
+1. Thinking on (done, see below).
 2. Execution feedback: let the model write and run its own small test, not just the static check.
 3. More repair rounds.
 4. The trained adapter in [LORA_PLAN.md](LORA_PLAN.md), which targets "prefer the retrieved
    API over memory" directly.
+
+### Thinking on (now the default)
+
+Run on an RTX 3060 Laptop GPU (Ollama, same Q4_K_M weights and rendered prompts, greedy) and
+scored in Windows venvs. Scoring parity with the Linux runs was checked: re-scoring the saved CPU
+outputs here gives the identical 34 and 31 passes. Four librosa 0.6 problems are excluded
+because their reference solutions need an audio backend.
+
+| | pass | median tokens | median time |
+|---|---|---|---|
+| 83 problems, thinking off | 31 | 102 | 2.5 s |
+| 83 problems, thinking on (4096-token budget, as first wired up) | 31 | 2806 | 60 s |
+
+Thinking on solved 10 problems that thinking off missed, and missed 10 that thinking off solved.
+Two fixes target its failures:
+* **Budget forcing.** 24/83 thoughts never closed `</think>` within 4096 tokens, so the
+  model wrote no answer; most of its 17 SyntaxErrors came from this. Now a thought that
+  hits the budget is closed and the model answers from it. 3 of the 24 then pass.
+* **API check + thinking repair (`repair` strategy).** The checker flagged 28/83 thinking
+  drafts, all of them failing ones, none of the passing ones. It now also searches submodules
+  (`librosa.mel_spectrogram` → "it exists as: librosa.feature.melspectrogram"). One
+  thinking repair round fixed 5 of the 8 API-mistake drafts.
+
+On a seeded random dev set of 10 (`#64 71 123 151 215 228 242 256 263 281`):
+
+| | pass |
+|---|---|
+| thinking off | 4/10 |
+| thinking on, as first wired up | 5/10 |
+| + budget forcing | 6/10 |
+| **+ API check & thinking repair** | **7/10** |
+
+These numbers are small. The full 96-problem run of the new pipeline has not been done yet.
+
+`extract_code` also no longer re-attaches the starting code when the model rewrites a
+partial last line (66/100 problems end mid-statement); the function's `def` line is the anchor.
+
+GPU / Windows run, from `agent/`: `LLM_BACKEND=ollama` (or `llamaserver` against
+`llama-server -m <gguf> -ngl 99`, about 25% faster on the 3060), plus `GC_ENVS`, `PY37` and
+`CODE_RAW`. Then
+`python -m coding.bench_code --conditions granite4.2-3b-think:closed,granite4.2-3b-think:repair`
+(add `--ids 64,71,...` for a subset). `granite4.2-3b` without `-think` is thinking off.
 
 **Magnet changes for coding** (in `src/docs.rs`, `registry.yaml`):
 * A new `sphinx_index` adapter. It reads each library's static Sphinx `searchindex.js` for the

@@ -1,6 +1,7 @@
 """Run coding strategies over a seeded, library-stratified GitChameleon sample.
 
-  python -m coding.bench_code --n 100 --conditions granite4.2-3b:closed,granite4.2-3b:rag_text,...
+  python -m coding.bench_code --n 100 --conditions granite4.2-3b-think:closed,granite4.2-3b:rag_text,...
+(`-think`: thinking on, the default; plain `granite4.2-3b`: thinking off)
 Resumable: results/raw/<model>__<strategy>.jsonl, finished ids skipped.
 """
 from __future__ import annotations
@@ -13,9 +14,9 @@ import time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RAW = os.path.join(HERE, "results", "raw")
-DEFAULT = ("granite4.2-3b:closed,granite4.2-3b:rag_text,granite4.2-3b:rag_kv,granite4.2-3b:agent,"
-           "granite4.2-3b:oracle")
+RAW = os.environ.get("CODE_RAW", os.path.join(HERE, "results", "raw"))
+DEFAULT = ",".join(f"granite4.2-3b-think:{s}" for s in ("closed", "repair", "rag_text", "rag_kv", "agent",
+                                                                 "oracle"))
 
 
 def sample(n: int, seed: int = 11) -> list[dict]:
@@ -47,6 +48,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--conditions", default=DEFAULT)
+    ap.add_argument("--ids", default="", help="comma-separated example ids: run only these from the sample")
     args = ap.parse_args()
     import magnet_client as magnet
     from coding.agent_code import Coder
@@ -57,6 +59,8 @@ def main() -> None:
         magnet.check_fetch_route()
     os.makedirs(RAW, exist_ok=True)
     probs = sample(args.n)
+    if args.ids:
+        probs = [p for p in probs if str(p["example_id"]) in set(args.ids.split(","))]
     for model in dict.fromkeys(m for m, _ in conds):
         coder = None
         for m, strat in conds:
@@ -68,7 +72,8 @@ def main() -> None:
             if not todo:
                 continue
             coder = coder or Coder(model)
-            drafts = load(os.path.join(RAW, f"{model}__rag_text.jsonl")) if strat == "agent" else {}
+            src = {"agent": "rag_text", "repair": "closed"}.get(strat)
+            drafts = load(os.path.join(RAW, f"{model}__{src}.jsonl")) if src else {}
             print(f"== {model}:{strat}: {len(todo)} to go", flush=True)
             with open(path, "a") as f:
                 for i, p in enumerate(todo, 1):
@@ -84,7 +89,8 @@ def main() -> None:
                     f.flush()
                     print(f"  [{i}/{len(todo)}] {'PASS' if rec['passed'] else 'fail'} {rec.get('wall_s', 0):5.1f}s "
                           f"{p['library']}=={p['version']} #{pid}"
-                          + (f" issues={len(rec.get('issues', []))}" if strat == 'agent' else ""), flush=True)
+                          + (f" issues={len(rec.get('issues', []))}" if strat in ('agent', 'repair') else ""),
+                          flush=True)
 
 
 if __name__ == "__main__":

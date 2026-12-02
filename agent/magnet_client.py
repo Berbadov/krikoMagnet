@@ -39,7 +39,7 @@ def ensure_server(budget_ms: int = 15000) -> subprocess.Popen | None:
     """Start `magnet serve` from the repo root if nothing is listening."""
     if healthy():
         return None
-    binary = os.path.join(REPO, "target", "release", "magnet")
+    binary = os.path.join(REPO, "target", "release", "magnet.exe" if os.name == "nt" else "magnet")
     if not os.path.exists(binary):
         raise SystemExit("build Magnet first: cargo build --release")
     env = dict(os.environ, MAGNET_RATE_PER_MIN="0", MAGNET_LOG=os.environ.get("MAGNET_LOG", "error"))

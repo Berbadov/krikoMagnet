@@ -45,6 +45,22 @@ def env_spec(p: dict) -> tuple[str, list[str]]:
     return p["python_version"], sorted(set(pkgs))
 
 
+def venv_python(d: str) -> str:
+    return os.path.join(d, "Scripts", "python.exe") if os.name == "nt" else os.path.join(d, "bin", "python")
+
+
+def sandbox_env(home: str) -> dict:
+    env = {"MPLBACKEND": "Agg", "HOME": home, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+           "MKL_NUM_THREADS": "1", "NUMBA_NUM_THREADS": "1"}
+    if os.name == "nt":
+        env.update(PATH=os.environ.get("SYSTEMROOT", r"C:\Windows") + r"\System32",
+                   SYSTEMROOT=os.environ.get("SYSTEMROOT", r"C:\Windows"), USERPROFILE=home, TEMP=home, TMP=home,
+                   PYTHONIOENCODING="utf-8")
+    else:
+        env["PATH"] = "/usr/bin:/bin"
+    return env
+
+
 def env_dir(p: dict) -> str:
     py, pkgs = env_spec(p)
     h = hashlib.sha1((py + "|" + " ".join(pkgs)).encode()).hexdigest()[:12]
@@ -60,12 +76,12 @@ def build_env(p: dict) -> tuple[str, bool, str]:
     try:
         interp = PY_OVERRIDES.get(py, py)
         subprocess.run([UV, "venv", "-q", "--python", interp, d], check=True, capture_output=True, timeout=600)
-        r = subprocess.run([UV, "pip", "install", "-q", "--python", os.path.join(d, "bin", "python"), *pkgs],
+        r = subprocess.run([UV, "pip", "install", "-q", "--python", venv_python(d), *pkgs],
                            capture_output=True, text=True, timeout=1800)
         if r.returncode != 0:
             return d, False, r.stderr[-400:]
         # old librosa/numba import pkg_resources, which newer venvs no longer ship
-        subprocess.run([UV, "pip", "install", "-q", "--python", os.path.join(d, "bin", "python"), "setuptools<70"],
+        subprocess.run([UV, "pip", "install", "-q", "--python", venv_python(d), "setuptools<70"],
                        capture_output=True, timeout=600)
         open(ok_marker, "w").close()
         return d, True, "built"
@@ -83,14 +99,13 @@ def reference_code(p: dict, solution: str) -> str:
 
 
 def run(p: dict, code: str, timeout: int = 60) -> tuple[bool, str]:
-    py = os.path.join(env_dir(p), "bin", "python")
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+    py = venv_python(env_dir(p))
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
         f.write(program(p, code))
         path = f.name
     try:
-        r = subprocess.run([py, path], capture_output=True, text=True, timeout=timeout,
-                           cwd=tempfile.gettempdir(), env={"PATH": "/usr/bin:/bin", "MPLBACKEND": "Agg",
-                                                           "HOME": tempfile.gettempdir()})
+        r = subprocess.run([py, path], capture_output=True, text=True, timeout=timeout, encoding="utf-8",
+                           errors="replace", cwd=tempfile.gettempdir(), env=sandbox_env(tempfile.gettempdir()))
         return r.returncode == 0, (r.stderr or r.stdout)[-600:]
     except subprocess.TimeoutExpired:
         return False, "timeout"
