@@ -24,3 +24,6 @@ data/scout_queue.txt
 # Agent prototype: local venv, caches
 agent/.venv/
 __pycache__/
+
+# Local git bundles (hand-off copies of unpushed commits)
+*.bundle
