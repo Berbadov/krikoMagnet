@@ -15,6 +15,11 @@ A thought that hits the token budget is closed and the model answers from it.
               -> one repair round with the findings + targeted Magnet lookups
   repair      like agent, but starting from the `closed` draft (no docs up front;
               only the lookups the API check asks for)
+  verify      `closed` draft -> every library API it uses is looked up in Magnet's
+              version-pinned docs (the passage that defines it) -> one revision
+              against those docs, always (not only when the API check objects)
+  harness     multi-turn tool loop (coding/harness.py): the model calls Magnet
+              search_docs and check_code (API check + mypy) as often as it needs
 """
 from __future__ import annotations
 
@@ -58,6 +63,8 @@ class Prompter:
         env = jinja2.Environment()
         env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(Exception(m))
         env.globals["strftime_now"] = lambda f: datetime.date(2026, 12, 1).strftime(f)  # fixed: stable prefix
+        env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: \
+            json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
         self.t = env.from_string(tpl)
 
     @staticmethod
@@ -192,6 +199,84 @@ def oracle_chunks(p: dict) -> tuple[list[str], float]:
     return render_chunks(rank_chunks(p["problem"] + "\n" + p["starting_code"], results)), time.time() - t0
 
 
+IMPORT_NAME = {"scikit-learn": "sklearn", "pillow": "PIL"}
+
+
+def api_names(code: str, library: str) -> list[str]:
+    """Fully qualified names of the pinned library's APIs that `code` uses, in order of use."""
+    root = IMPORT_NAME.get(library, library)
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    alias: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                alias[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+            for a in n.names:
+                alias[a.asname or a.name] = f"{n.module}.{a.name}"
+    out: list[str] = []
+    for n in ast.walk(tree):
+        if not isinstance(n, (ast.Attribute, ast.Name)):
+            continue
+        parts = []
+        while isinstance(n, ast.Attribute):
+            parts.append(n.attr)
+            n = n.value
+        if isinstance(n, ast.Name) and n.id in alias:
+            name = ".".join([alias[n.id]] + parts[::-1])
+            if name.split(".")[0] == root and name.count(".") >= 1:
+                out.append(name)
+    # keep the longest chain for each prefix: `a.b.c` makes `a.b` redundant
+    uniq = list(dict.fromkeys(out))
+    return [x for x in uniq if not any(y != x and y.startswith(x + ".") for y in uniq)]
+
+
+def best_passages(results: list[dict], query: str, n: int = 1) -> list[Passage]:
+    """Passages that define the queried symbol (`name(`, the dotted name), else share its words."""
+    from retrieval import chunk, tokenize
+
+    syms = re.findall(r"[A-Za-z_][\w.]*", query)
+    dotted = [s for s in syms if "." in s]
+    last = (dotted[-1] if dotted else syms[-1] if syms else "").rsplit(".", 1)[-1]
+    words = set(tokenize(query))
+    cands = []
+    for r in results:
+        body = clean(r.get("clean_markdown") or "")[:60000]
+        for ps in chunk(r.get("title") or r["url"], r["url"], body, words=160, stride=120):
+            score = len(words & set(tokenize(ps.text))) / max(1, len(words))
+            if last and last in ps.text:
+                score += 3 * (f"{last}(" in ps.text) + 2 * any(d in ps.text for d in dotted) + 1
+            cands.append((score, ps))
+    out, seen = [], set()
+    for _, ps in sorted(cands, key=lambda x: -x[0]):
+        if ps.text[:100] not in seen:
+            seen.add(ps.text[:100])
+            out.append(ps)
+        if len(out) == n:
+            break
+    return out
+
+
+def symbol_docs(p: dict, names: list[str], max_words: int = 900) -> list[str]:
+    """Version-pinned Magnet passages that define each name (not merely resemble the task)."""
+    pin = f"{p['library']}=={p['version']}"
+    names = names[:5]
+    outs = magnet.search_many([f"{pin} {n}" for n in names], k=3)
+    picked, used, seen = [], 0, set()
+    for name, o in zip(names, outs):
+        last = name.rsplit(".", 1)[-1]
+        for ps in best_passages(o.get("results", []), name):
+            if last not in ps.text or ps.text[:100] in seen or used + 160 > max_words:
+                continue
+            seen.add(ps.text[:100])
+            picked.append(f"\n[{name}, {pin}] {ps.text}\n")
+            used += len(ps.text.split())
+    return picked
+
+
 def load_cache() -> dict:
     out = {}
     if os.path.exists(CACHE):
@@ -204,7 +289,7 @@ def load_cache() -> dict:
 
 # ---------------------------------------------------------------- API check
 CHECKER = r'''
-import ast, importlib, inspect, json, sys, difflib
+import ast, importlib, inspect, json, sys, difflib, re
 src = open(sys.argv[1], encoding="utf-8").read()
 issues = []
 try:
@@ -256,9 +341,27 @@ def chain(node):
     if isinstance(node, ast.Name) and node.id in alias:
         return ".".join([alias[node.id]] + out[::-1])
     return None
+def deprecated(obj, path):
+    try:
+        doc = inspect.getdoc(obj) or ""
+    except Exception:
+        return None
+    # the object's own deprecation notice sits right under its summary; later ones are about usages
+    head = re.split(r"\n\s*(?:Parameters|Arguments|Args|Returns)\s*:?\s*\n", doc)[0][:600]
+    m = re.search(r"\.\. deprecated::[^\n]*\n((?:\s*\n)*(?:[ \t]+.*\n?)+)", head + "\n")
+    short = re.escape(path.rsplit(".", 1)[-1])
+    own = r"(?<![\w-])`*" + short + r"`*(?:\s+\w+){0,4}\s+(?:is|are|has been|have been|will be)\s+(?:deprecated|removed|moved)"
+    if m and re.search(own, " ".join(m.group(1).split())):  # the object itself, not one way of using it
+        why = " ".join(m.group(1).split())
+    elif head.lstrip().startswith("DEPRECATED"):
+        why = head.lstrip().split("\n\n")[0]
+    else:
+        return None
+    return f"`{path}` is deprecated in this installed version: {why[:220]}"
 seen = set()
 for name, full in alias.items():
-    _, err = resolve(full)
+    obj, err = resolve(full)
+    err = err or (deprecated(obj, full) if not inspect.ismodule(obj) else None)
     if err and err not in seen:
         seen.add(err); issues.append(err)
 for n in ast.walk(tree):
@@ -269,6 +372,7 @@ for n in ast.walk(tree):
     if not path:
         continue
     obj, err = resolve(path)
+    err = err or deprecated(obj, path)
     if err:
         if err not in seen:
             seen.add(err); issues.append(err)
@@ -306,6 +410,43 @@ def api_check(p: dict, code: str) -> list[str]:
             return []
 
 
+MYPY_CODES = {"call-arg", "attr-defined", "name-defined", "arg-type", "call-overload"}
+
+
+def type_check(p: dict, code: str) -> list[str]:
+    """mypy against the problem's own venv, so it sees the installed library's types and stubs."""
+    import tempfile
+
+    env = gc.env_dir(p)
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "cand.py")
+        open(src, "w", encoding="utf-8").write(code)
+        try:
+            r = subprocess.run([sys.executable, "-m", "mypy", "--python-executable", gc.venv_python(env),
+                                "--ignore-missing-imports", "--follow-imports=silent", "--show-error-codes",
+                                "--check-untyped-defs", "--no-error-summary", "--hide-error-context",
+                                "--cache-dir", os.path.join(gc.ENV_ROOT, ".mypy_cache", os.path.basename(env)), src],
+                               capture_output=True, text=True, timeout=120)
+        except Exception:
+            return []
+    out = []
+    for line in r.stdout.splitlines():
+        m = re.match(r".*?:(\d+): error: (.*)  \[([\w-]+)\]$", line)
+        if m and m.group(3) in MYPY_CODES:
+            out.append(f"line {m.group(1)}: {m.group(2)}")
+    return out[:5]
+
+
+def check_all(p: dict, code: str) -> list[str]:
+    """Syntax, then the API check and the type check against the installed version. Never the hidden test."""
+    try:
+        ast.parse(code)
+    except SyntaxError as e:
+        return [f"SyntaxError: {e}"]
+    issues = api_check(p, code)
+    return issues + [t for t in type_check(p, code) if not any(t.split(": ", 1)[-1] in i for i in issues)]
+
+
 # --------------------------------------------------------------- strategies
 class Coder:
     def __init__(self, model: str = "granite4.2-3b" + THINK):
@@ -341,12 +482,20 @@ class Coder:
         decoding makes it identical to regenerating, so its draft and costs are reused."""
         t0 = time.time()
         rec: dict = {"retrieval_s": 0.0, "llm_calls": 1}
-        if strategy == "repair" and draft:
+        if strategy == "harness":
+            from coding.harness import Harness
+
+            out = Harness(self.engine, self.prompter.t).solve(p, task_text(p).replace(" and nothing else", ""))
+            ok, err = gc.run(p, out["code"])
+            rec.update(out, passed=ok, error=None if ok else err[-300:], llm_calls=out["turns"],
+                       wall_s=time.time() - t0)
+            return rec
+        if strategy in ("repair", "verify") and draft:
             r = {"text": draft["raw"], "ttft_s": draft["ttft_s"], "prefill_tokens": draft["prefill_tokens"],
                  "context_tokens": draft["context_tokens"], "completion_tokens": draft["completion_tokens"],
                  "wall_s": draft["llm_s"], "forced_answer": draft.get("forced_answer", False)}
             rec["draft_reused"] = True
-        elif strategy in ("closed", "repair"):
+        elif strategy in ("closed", "repair", "verify"):
             r = self._gen(p, [], "text")
         elif strategy == "oracle":
             chunks, rs = oracle_chunks(p)
@@ -401,9 +550,39 @@ class Coder:
                 rec["llm_calls"] = 2
                 rec["repaired"] = True
                 rec["issues_after"] = api_check(p, code)
+        if strategy == "verify":
+            code, llm_s = self._verify(p, code, rec, llm_s)
         ok, err = gc.run(p, code)
         rec.update(code=code, passed=ok, error=None if ok else err[-300:], llm_s=llm_s, wall_s=time.time() - t0)
         return rec
+
+    def _verify(self, p: dict, code: str, rec: dict, llm_s: float) -> tuple[str, float]:
+        """Look up every library API the draft uses in version-pinned docs, then revise against them."""
+        pin = f"{p['library']}=={p['version']}"
+        names = api_names(code, p["library"])
+        issues = api_check(p, code)
+        t1 = time.time()
+        docs = symbol_docs(p, names) if names else []
+        rec.update(issues=issues, verify_names=names, n_chunks=len(docs), retrieval_s=time.time() - t1)
+        if not docs and not issues:
+            return code, llm_s
+        ask = ("\n\nYour draft solution:\n```python\n" + code + "\n```\n"
+               + (f"Checking it against the installed {pin} found these problems:\n- " + "\n- ".join(issues) + "\n"
+                  if issues else "")
+               + f"The documentation excerpts above are the official {pin} docs for the APIs the draft uses. Check "
+               "every library call in the draft against them: does it exist in this version, under this module path, "
+               "with these parameters, return values and behaviour? Fix anything that differs, and prefer the "
+               "documentation over what you remember. If the draft already matches, return it unchanged. Reply with "
+               "the complete code in a single ```python block.")
+        r2 = self._gen(p, docs, "text", extra=ask)
+        new = extract_code(r2["text"], p)
+        after = api_check(p, new)
+        rec.update(llm_calls=2, revised=new != code, issues_after=after, verify_raw=r2["text"])
+        # never trade a clean draft for one the checker objects to
+        if after and len(after) > len(issues):
+            rec["revision_rejected"] = True
+            return code, llm_s + r2["wall_s"]
+        return new, llm_s + r2["wall_s"]
 
     def _ttft_warm(self, p: dict, chunks: list[str]) -> float:
         pre, tail = self.prompter.split(task_text(p))

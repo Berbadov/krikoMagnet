@@ -72,7 +72,7 @@ def main() -> None:
             if not todo:
                 continue
             coder = coder or Coder(model)
-            src = {"agent": "rag_text", "repair": "closed"}.get(strat)
+            src = {"agent": "rag_text", "repair": "closed", "verify": "closed"}.get(strat)
             drafts = load(os.path.join(RAW, f"{model}__{src}.jsonl")) if src else {}
             print(f"== {model}:{strat}: {len(todo)} to go", flush=True)
             with open(path, "a") as f:
@@ -89,7 +89,8 @@ def main() -> None:
                     f.flush()
                     print(f"  [{i}/{len(todo)}] {'PASS' if rec['passed'] else 'fail'} {rec.get('wall_s', 0):5.1f}s "
                           f"{p['library']}=={p['version']} #{pid}"
-                          + (f" issues={len(rec.get('issues', []))}" if strat in ('agent', 'repair') else ""),
+                          + (f" issues={len(rec.get('issues', []))}" if strat in ('agent', 'repair', 'verify') else "")
+                          + (f" turns={rec.get('turns')} searches={rec.get('searches')}" if strat == 'harness' else ""),
                           flush=True)
 
 
