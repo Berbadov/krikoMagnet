@@ -8,6 +8,7 @@
     "test": "cargo test",
     "eval": "bun run eval/eval.ts",
     "eval:fresh": "bun run eval/eval.ts --fresh",
+    "eval:knowledge": "bun run eval/eval.ts --fresh --queries eval/knowledge_queries.jsonl --registry registry.knowledge.yaml --index data/knowledge_index.sqlite",
     "bench": "bun run eval/eval.ts --providers all --limit 50",
     "bench:pro": "bun run eval/eval.ts --fresh --pro",
     "health": "cargo run --release -- health"
