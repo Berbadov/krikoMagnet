@@ -28,6 +28,13 @@ use crate::text::{ranker_query, sha16, unslug};
 pub const QUERY_TTL_S: f64 = 6.0 * 3600.0;
 pub const CONTENT_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
 
+/// Bump when routing changes what a query returns, so cached results from before are not served.
+const QUERY_CACHE_GEN: u32 = 2;
+
+fn query_key(k: usize, query: &str) -> String {
+    sha16(&format!("registry|g{QUERY_CACHE_GEN}|{k}|{query}"))
+}
+
 pub struct PipelineCache {
     conn: Mutex<Connection>,
     pub query_ttl: f64,
@@ -409,7 +416,7 @@ impl Searcher {
         hints: &Hints,
     ) -> Value {
         let t0 = Instant::now();
-        let qh = sha16(&format!("registry|{k}|{query}"));
+        let qh = query_key(k, query);
         let cacheable = fetch_pages && hints.is_empty();
         if cacheable
             && let Some(cached_raw) = self.cache.get_query(&qh)
@@ -1092,7 +1099,7 @@ sites:
         assert_eq!(unlearned["plan"]["learned"], 0);
         assert!(unlearned["results"].as_array().unwrap().is_empty());
 
-        let qh = sha16(&format!("registry|5|{q}"));
+        let qh = query_key(5, q);
         let seeded = r#"{"results":[],"plan":{}}"#;
         searcher.cache.set_query(&qh, seeded);
         let with_hints = searcher.search(q, 5, true, None, &hints).await;

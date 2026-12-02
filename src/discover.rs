@@ -1874,6 +1874,10 @@ fn indexable(site: &Site, index: Option<&SiteIndex>) -> bool {
     idx.site_pages(&site.id) > 0
 }
 
+fn answers_package_queries(site: &Site) -> bool {
+    site.library.is_some() || site.topics.iter().any(|t| t == "code")
+}
+
 fn is_recall_only_site(site: &Site) -> bool {
     site.id == "cpsc"
         || site.id == "guvensizurun"
@@ -1898,11 +1902,15 @@ pub async fn discover(
     let idx_ref = index.map(|a| a.as_ref());
 
     // 1. Index-first domain-agnostic retrieval across all eligible indexed sites.
+    // A query that names a package (`scikit-learn==1.1 SimpleImputer`) only searches docs and
+    // code sites: elsewhere its version numbers and short names match unrelated pages.
+    let package_query = plan.selected.iter().any(|s| s.library.is_some());
     let mut outcomes: Vec<AdapterOutcome> = Vec::new();
     let indexed_sites: Vec<&Site> = reg
         .sites
         .iter()
         .filter(|s| indexable(s, idx_ref) && (!is_recall_only_site(s) || recall_query))
+        .filter(|s| !package_query || answers_package_queries(s))
         .collect();
 
     if let Some(idx) = index
@@ -2481,6 +2489,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_queries_only_reach_docs_and_code_sites() {
+        let site = |id: &str, topic: &str, library: Option<&str>| Site {
+            id: id.into(),
+            name: id.into(),
+            domain: format!("{id}.example"),
+            topics: vec![topic.into()],
+            language: "en".into(),
+            priority: None,
+            timeout_s: None,
+            index_max_age_days: None,
+            index_max_children: None,
+            library: library.map(Into::into),
+            aliases: library
+                .map(|_| vec!["sklearn".to_string()])
+                .unwrap_or_default(),
+            methods: vec![],
+        };
+        let (reviews, so, docs) = (
+            site("reviews", "general", None),
+            site("stackoverflow", "code", None),
+            site("docs-sklearn", "docs", Some("scikit-learn")),
+        );
+        // index pages of review/news sites matched `scikit-learn==1.1 SimpleImputer` on "1.1"
+        assert!(!answers_package_queries(&reviews));
+        assert!(answers_package_queries(&so) && answers_package_queries(&docs));
+
+        let reg = Registry {
+            version: 1,
+            sites: vec![reviews, so, docs],
+            open_web: None,
+            skipped: vec![],
+        };
+        let tr = HashMap::new();
+        let is_pkg = |q: &str| {
+            plan_sites(q, &reg, &tr, 6)
+                .selected
+                .iter()
+                .any(|s| s.library.is_some())
+        };
+        assert!(is_pkg("scikit-learn==1.1 SimpleImputer"));
+        assert!(!is_pkg("best hdmi 2.1 tv"));
     }
 
     #[tokio::test]
