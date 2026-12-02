@@ -1514,7 +1514,12 @@ async fn run_json_search(
 
 /// Version-exact docs search: fetch the doc root's Sphinx `searchindex.js`
 /// (first root template that serves one) and rank pages and API objects.
-async fn run_sphinx_index(site: &Site, method: &Method, query: &str, fetcher: &Fetcher) -> AdapterOutcome {
+async fn run_sphinx_index(
+    site: &Site,
+    method: &Method,
+    query: &str,
+    fetcher: &Fetcher,
+) -> AdapterOutcome {
     let names = site.library_names();
     let q = crate::docs::parse_query(query, &names);
     let mut out = AdapterOutcome {
@@ -1528,13 +1533,18 @@ async fn run_sphinx_index(site: &Site, method: &Method, query: &str, fetcher: &F
     if q.terms.is_empty() && q.dotted.is_empty() {
         return out;
     }
-    let link = method.url_template.as_deref().unwrap_or("{root}{docname}.html");
+    let link = method
+        .url_template
+        .as_deref()
+        .unwrap_or("{root}{docname}.html");
     let k = method.max_results.unwrap_or(8);
     for root in crate::docs::roots(&method.urls, q.version.as_deref()) {
         let idx = match crate::docs::cached(&root) {
             Some(i) => i,
             None => {
-                let res = fetcher.get(&format!("{root}searchindex.js"), GetOpts::default()).await;
+                let res = fetcher
+                    .get(&format!("{root}searchindex.js"), GetOpts::default())
+                    .await;
                 out.fetched += 1;
                 if res.robots_skipped {
                     out.status = "robots-denied".into();
@@ -1544,10 +1554,11 @@ async fn run_sphinx_index(site: &Site, method: &Method, query: &str, fetcher: &F
                     continue;
                 }
                 let (text, r) = (res.text, root.clone());
-                let parsed = tokio::task::spawn_blocking(move || crate::docs::DocsIndex::parse(&text, &r))
-                    .await
-                    .ok()
-                    .flatten();
+                let parsed =
+                    tokio::task::spawn_blocking(move || crate::docs::DocsIndex::parse(&text, &r))
+                        .await
+                        .ok()
+                        .flatten();
                 match parsed {
                     Some(i) => crate::docs::remember(i),
                     None => {

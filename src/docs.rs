@@ -22,7 +22,10 @@ use serde_json::{Map, Number, Value};
 
 /// Parse a JS object/array literal as emitted by Sphinx (bare or quoted keys).
 pub fn parse_js_literal(src: &str) -> Option<Value> {
-    let mut p = Js { b: src.as_bytes(), i: 0 };
+    let mut p = Js {
+        b: src.as_bytes(),
+        i: 0,
+    };
     let v = p.value()?;
     Some(v)
 }
@@ -86,7 +89,9 @@ impl Js<'_> {
                         }
                         self.i += 1;
                     }
-                    let k = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_string();
+                    let k = std::str::from_utf8(&self.b[start..self.i])
+                        .ok()?
+                        .to_string();
                     if k.is_empty() {
                         return None;
                     }
@@ -155,7 +160,12 @@ impl Js<'_> {
     }
     fn number(&mut self) -> Option<Value> {
         let start = self.i;
-        while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        while self.i < self.b.len()
+            && matches!(
+                self.b[self.i],
+                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+            )
+        {
             self.i += 1;
         }
         let s = std::str::from_utf8(&self.b[start..self.i]).ok()?;
@@ -189,14 +199,21 @@ pub struct DocsIndex {
 fn doc_list(v: &Value) -> Vec<usize> {
     match v {
         Value::Number(n) => n.as_u64().map(|x| vec![x as usize]).unwrap_or_default(),
-        Value::Array(a) => a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_u64().map(|x| x as usize))
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 fn str_list(v: &Value) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
+        .map(|a| {
+            a.iter()
+                .map(|x| x.as_str().unwrap_or("").to_string())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -213,7 +230,11 @@ impl DocsIndex {
         let map = |key: &str| -> HashMap<String, Vec<usize>> {
             v[key]
                 .as_object()
-                .map(|o| o.iter().map(|(k, d)| (k.to_lowercase(), doc_list(d))).collect())
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, d)| (k.to_lowercase(), doc_list(d)))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let (terms, titleterms) = (map("terms"), map("titleterms"));
@@ -231,7 +252,11 @@ impl DocsIndex {
         if let Some(prefixes) = v["objects"].as_object() {
             for (prefix, entries) in prefixes {
                 let mut push = |name: &str, arr: &[Value]| {
-                    let full = if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
+                    let full = if prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{prefix}.{name}")
+                    };
                     let doc = arr.first().and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                     let kind = kind_of(arr.get(1).and_then(|x| x.as_u64()).unwrap_or(0));
                     let raw = arr.get(3).and_then(|x| x.as_str()).unwrap_or("");
@@ -241,7 +266,12 @@ impl DocsIndex {
                         a => a.to_string(),
                     };
                     if doc < docnames.len() {
-                        objects.push(Obj { full, doc, anchor, kind });
+                        objects.push(Obj {
+                            full,
+                            doc,
+                            anchor,
+                            kind,
+                        });
                     }
                 };
                 match entries {
@@ -266,7 +296,14 @@ impl DocsIndex {
                 }
             }
         }
-        Some(Self { root: root.to_string(), docnames, titles, terms, titleterms, objects })
+        Some(Self {
+            root: root.to_string(),
+            docnames,
+            titles,
+            terms,
+            titleterms,
+            objects,
+        })
     }
 
     /// Docs matching a query term: exact Sphinx (Porter) stems, or stems that
@@ -321,7 +358,9 @@ impl DocsIndex {
             for d in dotted {
                 if lower == *d {
                     s += 30.0;
-                } else if lower.ends_with(&format!(".{d}")) || d.ends_with(&format!(".{last}")) && last.len() > 2 {
+                } else if lower.ends_with(&format!(".{d}"))
+                    || d.ends_with(&format!(".{last}")) && last.len() > 2
+                {
                     s += 12.0;
                 }
             }
@@ -380,11 +419,15 @@ impl DocsIndex {
     }
 
     fn title(&self, d: usize) -> String {
-        self.titles.get(d).cloned().unwrap_or_else(|| self.docnames[d].clone())
+        self.titles
+            .get(d)
+            .cloned()
+            .unwrap_or_else(|| self.docnames[d].clone())
     }
 
     fn page_url(&self, d: usize, link: &str) -> String {
-        link.replace("{root}", &self.root).replace("{docname}", &self.docnames[d])
+        link.replace("{root}", &self.root)
+            .replace("{docname}", &self.docnames[d])
     }
 }
 
@@ -431,9 +474,43 @@ pub struct DocsQuery {
 }
 
 const DOC_STOP: &[&str] = &[
-    "a", "an", "the", "of", "in", "on", "to", "for", "and", "or", "with", "by", "is", "are", "how", "what",
-    "use", "using", "from", "into", "that", "this", "it", "be", "as", "at", "do", "does", "version",
-    "python", "function", "method", "api", "docs", "documentation", "example", "code",
+    "a",
+    "an",
+    "the",
+    "of",
+    "in",
+    "on",
+    "to",
+    "for",
+    "and",
+    "or",
+    "with",
+    "by",
+    "is",
+    "are",
+    "how",
+    "what",
+    "use",
+    "using",
+    "from",
+    "into",
+    "that",
+    "this",
+    "it",
+    "be",
+    "as",
+    "at",
+    "do",
+    "does",
+    "version",
+    "python",
+    "function",
+    "method",
+    "api",
+    "docs",
+    "documentation",
+    "example",
+    "code",
 ];
 
 pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
@@ -442,7 +519,8 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
     let mut dotted = Vec::new();
     let is_name = |s: &str| names.iter().any(|n| n.eq_ignore_ascii_case(s));
     for raw in query.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '='));
+        let tok =
+            raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '='));
         if let Some((lib, ver)) = tok.split_once("==") {
             if is_name(lib) && looks_like_version(ver) {
                 version = Some(ver.to_string());
@@ -463,10 +541,12 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
             let mut d = low.trim_start_matches('.').to_string();
             // alias prefix -> import name: `np.prod` -> `numpy.prod`, `sklearn.x` stays.
             // The import name is the first package name without a dash (scikit-learn -> sklearn).
-            if let (Some((head, rest)), Some(import)) = (d.split_once('.'), names.iter().find(|n| !n.contains('-'))) {
-                if is_name(head) && head != import {
-                    d = format!("{import}.{rest}");
-                }
+            if let (Some((head, rest)), Some(import)) =
+                (d.split_once('.'), names.iter().find(|n| !n.contains('-')))
+                && is_name(head)
+                && head != import
+            {
+                d = format!("{import}.{rest}");
             }
             dotted.push(d);
             for part in low.split('.') {
@@ -487,13 +567,23 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
         }
     }
     terms.dedup();
-    DocsQuery { version, terms, dotted }
+    DocsQuery {
+        version,
+        terms,
+        dotted,
+    }
 }
 
 fn looks_like_version(s: &str) -> bool {
     let mut parts = s.split('.');
-    let first_ok = parts.next().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    first_ok && s.contains('.') && s.split('.').skip(1).all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()))
+    let first_ok = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    first_ok
+        && s.contains('.')
+        && s.split('.')
+            .skip(1)
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// Doc-root templates for a version, in registry order. Templates with
@@ -566,10 +656,18 @@ mod tests {
         assert_eq!(a.docnames.len(), 3);
         assert_eq!(a.objects.len(), 3);
         assert!(a.terms.contains_key("été"));
-        let m = a.objects.iter().find(|o| o.full == "scipy.spatial.distance.minkowski").unwrap();
+        let m = a
+            .objects
+            .iter()
+            .find(|o| o.full == "scipy.spatial.distance.minkowski")
+            .unwrap();
         assert_eq!(m.anchor, "scipy.spatial.distance.minkowski");
         assert_eq!(m.kind, "function");
-        let module = a.objects.iter().find(|o| o.full == "scipy.spatial").unwrap();
+        let module = a
+            .objects
+            .iter()
+            .find(|o| o.full == "scipy.spatial")
+            .unwrap();
         assert_eq!(module.anchor, "module-scipy.spatial");
 
         let b = DocsIndex::parse(NEW, "https://librosa.org/doc/latest/").unwrap();
@@ -580,7 +678,10 @@ mod tests {
     #[test]
     fn search_ranks_api_objects_and_stems() {
         let a = DocsIndex::parse(OLD, "https://docs.scipy.org/doc/scipy-1.9.2/").unwrap();
-        let q = parse_query("scipy==1.9.2 weighted minkowski distances", &["scipy".into()]);
+        let q = parse_query(
+            "scipy==1.9.2 weighted minkowski distances",
+            &["scipy".into()],
+        );
         assert_eq!(q.version.as_deref(), Some("1.9.2"));
         let hits = a.search(&q.terms, &q.dotted, 5, "{root}{docname}.html");
         assert_eq!(
@@ -588,8 +689,14 @@ mod tests {
             "https://docs.scipy.org/doc/scipy-1.9.2/reference/generated/scipy.spatial.distance.minkowski.html#scipy.spatial.distance.minkowski"
         );
         let b = DocsIndex::parse(NEW, "https://librosa.org/doc/latest/").unwrap();
-        let q = parse_query("librosa estimate fundamental frequency pyin", &["librosa".into()]);
-        assert_eq!(b.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title, "librosa.pyin");
+        let q = parse_query(
+            "librosa estimate fundamental frequency pyin",
+            &["librosa".into()],
+        );
+        assert_eq!(
+            b.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title,
+            "librosa.pyin"
+        );
     }
 
     #[test]
@@ -599,9 +706,15 @@ mod tests {
         let names = vec!["numpy".to_string(), "np".to_string()];
         let q = parse_query("numpy==1.21.0 np.prod", &names);
         assert_eq!(q.dotted, vec!["numpy.prod"]);
-        assert_eq!(idx.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title, "numpy.prod");
+        assert_eq!(
+            idx.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title,
+            "numpy.prod"
+        );
         let q = parse_query("numpy==1.21.0 product of array prod", &names);
-        assert_eq!(idx.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title, "numpy.prod");
+        assert_eq!(
+            idx.search(&q.terms, &q.dotted, 3, "{root}{docname}.html")[0].title,
+            "numpy.prod"
+        );
     }
 
     #[test]
@@ -618,16 +731,26 @@ mod tests {
         let q = parse_query("sklearn 1.1 sklearn.decomposition.FastICA whiten", &names);
         assert_eq!(q.version.as_deref(), Some("1.1"));
         assert_eq!(q.dotted, vec!["sklearn.decomposition.fastica"]);
-        assert!(q.terms.contains(&"fastica".to_string()) && q.terms.contains(&"whiten".to_string()));
+        assert!(
+            q.terms.contains(&"fastica".to_string()) && q.terms.contains(&"whiten".to_string())
+        );
         let tpl = vec![
             "https://flask.palletsprojects.com/en/{minor}.x/".to_string(),
             "https://flask.palletsprojects.com/en/stable/".to_string(),
         ];
         assert_eq!(
             roots(&tpl, Some("3.0.0")),
-            vec!["https://flask.palletsprojects.com/en/3.0.x/", "https://flask.palletsprojects.com/en/stable/"]
+            vec![
+                "https://flask.palletsprojects.com/en/3.0.x/",
+                "https://flask.palletsprojects.com/en/stable/"
+            ]
         );
-        assert_eq!(roots(&tpl, None), vec!["https://flask.palletsprojects.com/en/stable/"]);
-        assert!(!looks_like_version("abc") && looks_like_version("2.0.0") && looks_like_version("1.13"));
+        assert_eq!(
+            roots(&tpl, None),
+            vec!["https://flask.palletsprojects.com/en/stable/"]
+        );
+        assert!(
+            !looks_like_version("abc") && looks_like_version("2.0.0") && looks_like_version("1.13")
+        );
     }
 }

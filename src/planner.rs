@@ -73,11 +73,13 @@ pub fn query_libraries(query: &str) -> Vec<String> {
         .split_whitespace()
         .map(|t| {
             let t = t.split("==").next().unwrap_or(t);
-            t.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
+            t.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            })
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
         })
         .filter(|t| !t.is_empty())
         .collect()

@@ -331,7 +331,10 @@ async fn fetch(State(st): State<Arc<AppState>>, Json(req): Json<HttpFetchReq>) -
     let url = req.url.trim().to_string();
     let parsed = url::Url::parse(&url);
     if url.len() > 2048 || !matches!(parsed.as_ref().map(|u| u.scheme()), Ok("http" | "https")) {
-        return error_response(StatusCode::BAD_REQUEST, "url must be an http(s) URL up to 2048 characters");
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "url must be an http(s) URL up to 2048 characters",
+        );
     }
     let max_chars = req.max_chars.unwrap_or(8000).clamp(1, MAX_FETCH_CHARS);
     let s = st.searcher.clone();
