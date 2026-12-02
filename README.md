@@ -30,7 +30,8 @@ Rewritten as a single minimal Rust binary (`magnet`) with Bun TypeScript tooling
 5. **Serve & MCP** ([src/main.rs](src/main.rs), [src/server.rs](src/server.rs)) —
    CLI, Axum HTTP server (`POST /search`, `GET /health`, `GET /metrics`,
    `POST /cache/clear-queries`, `POST /learn`, `GET /learn/stats`), and stdio
-   MCP server (`magnet_search`, `magnet_fetch`, `magnet_health`).
+   MCP server (`magnet_search`, `magnet_knowledge_search`, `magnet_fetch`,
+   `magnet_health`).
 6. **Learn** ([src/learn.rs](src/learn.rs)) — anonymous, k-gated aggregates
    about products and sources improve ranking and grow the index; see
    [Learning and privacy](#learning-and-privacy).
@@ -49,6 +50,7 @@ cargo test
 
 # CLI search, fetch, health, calibration, and autonomous source scouting
 ./target/release/magnet search "lg c1 burn in" -k 5
+./target/release/magnet know "rfc 9309 robots exclusion protocol" -k 5   # knowledge-work registry
 ./target/release/magnet health
 ./target/release/magnet calibrate
 ./target/release/magnet measure https://example.com/a https://example.com/b
@@ -67,6 +69,7 @@ cargo test
 
 # Evaluation, full subsystem suite, & paid-provider comparison via Bun
 bun run eval:fresh
+bun run eval:knowledge   # 30-query professional/knowledge-work suite (registry.knowledge.yaml)
 bun run bench:pro
 bun run bench -- --dry-run
 ```
@@ -193,6 +196,58 @@ coverage threshold rejects one more near miss but also marks the exact Vaillant
 F28 fault-code page insufficient for `vaillant ecotec fault code f28`.
 
 `bun run eval` re-checks `sufficient` against the qrels on a live run.
+
+## Knowledge work (`magnet know` / `magnet_knowledge_search`)
+
+The same engine-free pipeline runs against a second, professional registry,
+[registry.knowledge.yaml](registry.knowledge.yaml), for knowledge work instead of
+consumer buying: reference (Wikipedia EN/TR via the robots-allowed
+`api.wikimedia.org` gateway), scholarly (Crossref, Europe PMC over the PubMed
+corpus), standards (RFC Editor sitemap, docs.rs) and professional Q&A (Stack
+Overflow, Math SE, Super User via the allowed `api.stackexchange.com`).
+Sources whose robots.txt forbids the needed path (arXiv API, NCBI E-utilities,
+SEC EFTS) are listed in that file's `skipped` with the reason, exactly like
+`registry.yaml`.
+
+```bash
+# CLI — same flags as `search`; uses registry.knowledge.yaml and its own index
+./target/release/magnet know "crispr cas9 jinek 2012" -k 5
+
+# Optional separate FTS5 index for the knowledge registry
+./target/release/magnet index build --registry registry.knowledge.yaml --db data/knowledge_index.sqlite
+
+# MCP — the stdio server exposes magnet_knowledge_search next to magnet_search
+./target/release/magnet mcp
+```
+
+`know` defaults to `registry.knowledge.yaml` + `data/knowledge_index.sqlite`;
+override with `--registry`/`--index` or `MAGNET_KNOWLEDGE_REGISTRY` /
+`MAGNET_KNOWLEDGE_INDEX`. In `mcp`, if the knowledge registry cannot be opened,
+`magnet_knowledge_search` falls back to the main registry with a warning on
+stderr. All politeness and privacy rules apply unchanged (honest UA, robots.txt,
+rate limits, k-anonymous learning, no query text in learned data).
+
+### Professional benchmark
+
+[eval/knowledge_queries.jsonl](eval/knowledge_queries.jsonl) holds 30 judged
+queries across science, medicine, law, finance, engineering, standards and
+general reference (EN + TR), in the same qrels format as `eval/queries.jsonl`,
+following the BEIR-style closed-set methodology used by the consumer suite.
+Run it with:
+
+```bash
+bun run eval:knowledge
+# or explicitly:
+bun run eval/eval.ts --fresh --queries eval/knowledge_queries.jsonl \
+  --registry registry.knowledge.yaml --index data/knowledge_index.sqlite
+```
+
+`eval.ts` gained `--queries <path>` and `--registry <path>`; every other flag
+(`--fresh`, `--k`, `--limit`, `--json`, `--markdown`, `--providers`) works
+unchanged against the knowledge suite. The open-web pooled grading and
+sufficiency-vs-qrels tables degrade to empty for query ids that have no
+`open_qrels.jsonl` pool, so closed-set metrics (Hit@k, MRR, nDCG, latency,
+extraction) are reported as usual.
 
 ## Learning and privacy
 
@@ -447,6 +502,7 @@ Strictly measures exact URL recovery inside Magnet's `21` curated domains:
 Cargo.toml          single Rust binary crate (`magnet`)
 package.json        Bun task scripts
 registry.yaml       21 consumer sites + 5 general sources + skipped reasons
+registry.knowledge.yaml  professional knowledge-work sources + skipped reasons
 Dockerfile          multi-stage image (non-root, /app/data volume, healthcheck)
 .github/workflows/  CI: fmt, clippy, test, release build
 src/
@@ -469,8 +525,9 @@ tests/
   privacy.rs        end-to-end privacy invariants (DB columns, logs, hints, k)
 eval/
   queries.jsonl     60 EN/TR benchmark queries (59 judged closed-set qrels)
+  knowledge_queries.jsonl  30 professional knowledge-work queries (closed-set qrels)
   open_qrels.jsonl  682 blind pooled open-web graded qrels across Magnet/DeepSeek/Linkup
-  eval.ts           Bun evaluation & paid-provider comparison harness
+  eval.ts           Bun evaluation & paid-provider comparison harness (--queries/--registry)
 ```
 
 ## Licence
