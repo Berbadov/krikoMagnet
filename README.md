@@ -25,8 +25,9 @@ Rewritten as a single minimal Rust binary (`magnet`) with Bun TypeScript tooling
    authority prior + exponential freshness + discovery score.
 4. **Fetch & Extract** ([src/http.rs](src/http.rs), [src/extract.rs](src/extract.rs)) —
    honest `KrikoMagnet/0.2` user agent, `robots.txt` enforced and cached, >=1 s
-   per host + `Crawl-delay`, conditional GET, `Retry-After` backoff, pure-Rust
-   Readability + SSR/JSON-LD prose extraction, and SQLite WAL caches.
+   per host + `Crawl-delay` between content requests (`robots.txt` itself is read
+   first and does not start that interval), conditional GET, `Retry-After` backoff,
+   pure-Rust Readability + SSR/JSON-LD prose extraction, and SQLite WAL caches.
 5. **Serve & MCP** ([src/main.rs](src/main.rs), [src/server.rs](src/server.rs)) —
    CLI, Axum HTTP server (`POST /search`, `POST /fetch`, `GET /health`, `GET /metrics`,
    `POST /cache/clear-queries`, `POST /learn`, `GET /learn/stats`), and stdio
@@ -353,8 +354,8 @@ be sold, shared for advertising, or used for ad targeting or profiling.
 Measured on branch `rewrite/rust` (`magnet v0.3.0`, release build) across the
 60-query EN/TR evaluation suite ([eval/queries.jsonl](eval/queries.jsonl), 59
 judged) using honest `KrikoMagnet/0.2` HTTP requests with `robots.txt`
-enforcement and `>=1 s` per-host rate limiting (`0` robots violations, `2.3%`
-soft/hard block rate, `$0.0000` search API cost).
+enforcement and `>=1 s` per-host rate limiting between content requests (`0`
+robots violations, `2.3%` soft/hard block rate, `$0.0000` search API cost).
 
 ### End-to-End IR, Latency & Extraction (`59` Judged Queries, Top-5)
 

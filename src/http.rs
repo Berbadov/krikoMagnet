@@ -555,8 +555,9 @@ impl Fetcher {
             return p;
         }
         let robots_url = format!("{origin}/robots.txt");
-        let host = host_of(&robots_url);
-        self.limiter.wait(&host, None).await;
+        // Not paced, and it does not start the host's interval: robots.txt has to be read before
+        // the resource it governs, so pacing the pair only adds a second to every new host. Every
+        // other request still keeps >=1 s per host between itself and the previous one.
         let mut hdrs = HashMap::new();
         hdrs.insert("User-Agent".into(), USER_AGENT.into());
         let resp = {
