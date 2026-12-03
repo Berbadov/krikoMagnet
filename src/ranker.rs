@@ -6,10 +6,10 @@ const K1: f64 = 1.2;
 const B: f64 = 0.75;
 const PRIOR_LN: f64 = 13.815510557964274; // ln(1_000_000)
 const TAU_DAYS: f64 = 90.0;
-const ALPHA: f64 = 0.40;
-const BETA: f64 = 0.60;
+const ALPHA: f64 = 0.55;
+const BETA: f64 = 0.45;
 const GAMMA: f64 = 0.15;
-const DELTA: f64 = 0.30;
+const DELTA: f64 = 0.70;
 
 #[derive(Clone, Debug)]
 pub struct RankInput {

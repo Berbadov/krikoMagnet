@@ -1904,7 +1904,14 @@ pub async fn discover(
     // 1. Index-first domain-agnostic retrieval across all eligible indexed sites.
     // A query that names a package (`scikit-learn==1.1 SimpleImputer`) only searches docs and
     // code sites: elsewhere its version numbers and short names match unrelated pages.
-    let package_query = plan.selected.iter().any(|s| s.library.is_some());
+    //
+    // A brand or model in the query cancels that routing. Library aliases collide with ordinary
+    // words in other languages — Turkish "pil" (battery) is Pillow's `PIL` — and a consumer query
+    // routed to the docs would answer with nothing.
+    let brand_context = query_terms(query, false)
+        .iter()
+        .any(|t| BRAND_TERMS.contains(&t.as_str()));
+    let package_query = !brand_context && plan.selected.iter().any(|s| s.library.is_some());
     let mut outcomes: Vec<AdapterOutcome> = Vec::new();
     let indexed_sites: Vec<&Site> = reg
         .sites

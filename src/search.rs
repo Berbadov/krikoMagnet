@@ -898,7 +898,19 @@ async fn fetch_many(
     for u in urls.iter().cloned() {
         let f = fetcher.clone();
         set.spawn(async move {
-            let res = f.get(&u, GetOpts::default()).await;
+            let res = f
+                .get(
+                    &u,
+                    GetOpts {
+                        // A page that has not answered in 10 s is not going to make a better
+                        // result, and three retries would hold every other result behind it.
+                        // Discovery keeps the longer default; there the fetch is the only source.
+                        timeout_s: 10.0,
+                        retries: 1,
+                        ..GetOpts::default()
+                    },
+                )
+                .await;
             if res.robots_skipped {
                 return (
                     u,

@@ -359,21 +359,21 @@ robots violations, `2.3%` soft/hard block rate, `$0.0000` search API cost).
 
 ### End-to-End IR, Latency & Extraction (`59` Judged Queries, Top-5)
 
-Run via `bun run eval/eval.ts --fresh --pro` (`budget=0ms`, cold HTTP fetches ->
+Run via `bun run eval/eval.ts --fresh` (`budget=0ms`, cold HTTP fetches ->
 warm fetch cache -> warm query cache):
 
 | Metric | Result |
 |---|---|
 | Judged queries | `59` (`31` EN / `28` TR) |
-| **Hit@1 / Hit@3 / Hit@5** | `62.7%` / `86.4%` / `93.2% [86.4–98.3%]` |
-| **MRR@5 (95% CI)** | `0.745 [0.655–0.832]` |
-| **nDCG@1 / nDCG@3 / nDCG@5 (95% CI)** | `0.627` / `0.678` / `0.730 [0.650–0.807]` |
-| **Precision@5 / Domain-Hit@5** | `0.264` / `98.3%` |
-| Cold latency (`p50 / p90 / p95 / p99`) | `5905 / 12878 / 16945 / 18200 ms` (`0.15 QPS`) |
-| Warm-fetch latency (`p50 / p95 / p99`) | `333 / 4435 / 6291 ms` (`0.9 QPS`) |
-| Warm query-cache (`p50 / p95 / p99`) | `1.5 / 3.9 / 6.3 ms` (`545 QPS`) |
-| Extraction (`median chars / <300 short rate`) | `5258 chars` / `0.0%` |
-| Language slice (`EN` / `TR` Hit@5 · nDCG@5) | EN `100.0% · 0.750` / TR `85.7% · 0.709` |
+| **Hit@1 / Hit@3 / Hit@5** | `71.2%` / `88.1%` / `94.9% [88.1–100.0%]` |
+| **MRR@5 (95% CI)** | `0.797 [0.712–0.879]` |
+| **nDCG@1 / nDCG@3 / nDCG@5 (95% CI)** | `0.712` / `0.725` / `0.772 [0.689–0.847]` |
+| **Precision@5 / Domain-Hit@5** | `0.268` / `96.6%` |
+| Cold latency (`p50 / p90 / p95 / p99`) | `3064 / 7399 / 7829 / 14138 ms` (`0.27 QPS`) |
+| Warm-fetch latency (`p50 / p95 / p99`) | `199 / 3173 / 5637 ms` (`1.3 QPS`) |
+| Warm query-cache (`p50 / p95 / p99`) | `3.9 / 5.8 / 6.0 ms` (`258 QPS`) |
+| Extraction (`median chars / <300 short rate`) | `5292 chars` / `0.0%` |
+| Language slice (`EN` / `TR` Hit@5 · nDCG@5) | EN `100.0% · 0.771` / TR `89.3% · 0.772` |
 
 ### Head-to-Head Provider Benchmark (`--providers all --limit 50`, `budget=15s`)
 
