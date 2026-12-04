@@ -169,9 +169,11 @@ class Harness:
                     "Check the code against the documentation yourself, and do not claim it is correct.")
         if not issues:
             return (f"Syntax, imports, attribute names, keyword arguments and types are consistent with the installed "
-                    f"{pin}. This does not mean the code is correct: no behaviour was run, so an answer that works "
-                    "but does the wrong thing still passes this check. Re-read the task before you answer.")
-        return f"Problems found against the installed {pin}:\n- " + "\n- ".join(issues)
+                    f"{pin}, and calling the function with invented inputs did not crash. This still says nothing "
+                    "about whether the values it returns are right. Re-read the task before you answer.")
+        head = ("Problems found when running the code"
+                if any("running the code failed" in i for i in issues) else f"Problems found against the installed {pin}")
+        return head + ":\n- " + "\n- ".join(issues)
 
     def seed_lookup(self, p: dict) -> str:
         """One small docs lookup before the model speaks, from the task statement.

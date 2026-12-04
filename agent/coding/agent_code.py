@@ -533,6 +533,103 @@ def find_api(p: dict, query: str) -> list[dict]:
         raise CheckUnavailable(f"could not search the installed {p['library']} for names: {e!r}") from e
 
 
+# Runs the candidate once with invented inputs. Static checks cannot see the failures that actually
+# sank the last runs: `return buf.getvalue()` placed outside its `with` closes the buffer, so every
+# answer raised ValueError while import names, signatures and types were all consistent. This asserts
+# nothing and knows no expected value — it only reports that the code raised when called.
+SMOKE = r'''
+import importlib.util, inspect, json, sys, traceback, warnings
+path, fname = sys.argv[1], sys.argv[2]
+warnings.simplefilter("ignore")
+spec = importlib.util.spec_from_file_location("cand", path)
+mod = importlib.util.module_from_spec(spec)
+try:
+    spec.loader.exec_module(mod)
+except Exception as e:
+    print(json.dumps({"ok": False, "error": f"importing the code raised {type(e).__name__}: {e}"}))
+    raise SystemExit
+fn = getattr(mod, fname, None)
+if not callable(fn):
+    print(json.dumps({"ok": True}))
+    raise SystemExit
+try:
+    sig = inspect.signature(fn)
+except Exception:
+    print(json.dumps({"ok": True}))
+    raise SystemExit
+def dummy(name, ann):
+    t, h = str(ann).lower(), (name or "").lower()
+    try:
+        import numpy as np
+        if "ndarray" in t or "array" in t or h.startswith(("arr", "a", "x", "y", "data")):
+            return np.array([1, 2, 3])
+    except Exception:
+        pass
+    try:
+        import pandas as pd
+        if "dataframe" in t or h.startswith("df"):
+            return pd.DataFrame([[1, 2], [3, 4]])
+        if "series" in t or h.startswith("ser"):
+            return pd.Series([1, 2])
+    except Exception:
+        pass
+    try:
+        import sympy
+        if "matrix" in t:
+            return sympy.eye(2)
+        if "symbol" in t or h in ("t", "z", "x", "s", "var", "a"):
+            return sympy.Symbol(h or "x")
+        if "expr" in t:
+            return sympy.Symbol(h or "x")
+    except Exception:
+        pass
+    for key, val in (("int", 1), ("float", 1.0), ("str", "x"), ("bool", True),
+                     ("list", [1, 2]), ("tuple", (1, 2)), ("dict", {"a": 1})):
+        if key in t:
+            return val
+    return object() if "object" in t or t in ("", "any") else None
+args = [dummy(n, prm.annotation) for n, prm in sig.parameters.items()]
+try:
+    out = fn(*args)
+except Exception:
+    print(json.dumps({"ok": False, "error": "calling " + fname + "(...) raised "
+                      + traceback.format_exc().strip().splitlines()[-1][:200]}))
+    raise SystemExit
+# A placeholder body returns None and gets called without complaint; the signature is the giveaway.
+if out is None and "none" not in str(sig.return_annotation).lower():
+    print(json.dumps({"ok": False, "error": fname + "(...) returned None, but it is declared to return "
+                      + str(sig.return_annotation)[:80]}))
+    raise SystemExit
+print(json.dumps({"ok": True, "returned": type(out).__name__}))
+'''
+
+
+def smoke(p: dict, code: str) -> list[str]:
+    """Call the function the problem defines, once, with invented inputs. Crashes only."""
+    import tempfile
+
+    m = re.search(r"^def\s+(\w+)", p["starting_code"], re.M)
+    if not m:
+        return []
+    py = _venv(p)
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "cand.py")
+        open(src, "w", encoding="utf-8").write(code)
+        try:
+            r = subprocess.run([py, "-c", SMOKE, src, m.group(1)], capture_output=True, text=True, timeout=120,
+                               cwd=d, env=gc.sandbox_env(d))
+        except Exception:
+            return []  # a probe that cannot run is not a finding; the static checks still speak
+        tail = r.stdout.strip().splitlines()
+        if not tail:
+            return []
+        try:
+            rec = json.loads(tail[-1])
+        except ValueError:
+            return []
+    return [] if rec.get("ok") else [f"running the code failed: {rec.get('error')}"]
+
+
 def type_check(p: dict, code: str) -> list[str]:
     import tempfile
 
@@ -571,12 +668,14 @@ def check_all(p: dict, code: str) -> list[str]:
         return [f"SyntaxError: {e}"]
     issues = api_check(p, code)
     try:
-        return issues + [t for t in type_check(p, code) if not any(t.split(": ", 1)[-1] in i for i in issues)]
+        issues += [t for t in type_check(p, code) if not any(t.split(": ", 1)[-1] in i for i in issues)]
     except CheckUnavailable:
         # The API check is the one that knows the installed version's names and signatures, and it
         # ran; the type check only adds to it. Losing its findings because the second opinion is
         # missing would repeat the original mistake in the other direction.
-        return issues
+        pass
+    # last, because a crash is the most concrete thing that can be said about the code
+    return issues + smoke(p, code)
 
 
 # --------------------------------------------------------------- strategies
