@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -29,10 +29,31 @@ pub const QUERY_TTL_S: f64 = 6.0 * 3600.0;
 pub const CONTENT_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
 
 /// Bump when routing changes what a query returns, so cached results from before are not served.
-const QUERY_CACHE_GEN: u32 = 3;
+const QUERY_CACHE_GEN: u32 = 5;
+
+/// Identity of the binary answering the query: its size and modification time.
+///
+/// The cache outlives the build, so without this a rebuilt engine keeps serving the answers of the
+/// previous one. That is not a theoretical problem: it silently made two rounds of ranking work
+/// measure the old code. Bumping `QUERY_CACHE_GEN` by hand covers deliberate routing changes; this
+/// covers everything else.
+fn build_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        std::env::current_exe()
+            .and_then(|exe| exe.metadata())
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|t| {
+                let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                format!("{}.{:09}", since.as_secs(), since.subsec_nanos())
+            })
+            .unwrap_or_default()
+    })
+}
 
 fn query_key(k: usize, query: &str) -> String {
-    sha16(&format!("registry|g{QUERY_CACHE_GEN}|{k}|{query}"))
+    sha16(&format!("registry|g{QUERY_CACHE_GEN}|{}|{k}|{query}", build_id()))
 }
 
 pub struct PipelineCache {

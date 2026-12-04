@@ -353,12 +353,17 @@ impl DocsIndex {
     pub fn search(&self, terms: &[String], dotted: &[String], k: usize, link: &str) -> Vec<DocHit> {
         let n = self.docnames.len() as f64;
         let mut doc_score: HashMap<usize, f64> = HashMap::new();
+        let mut coverage: HashMap<usize, u32> = HashMap::new();
         for t in terms {
             for (map, w) in [(&self.terms, 1.0), (&self.titleterms, 2.5)] {
                 for docs in Self::stem_hits(map, t) {
                     let idf = (1.0 + n / (1.0 + docs.len() as f64)).ln();
                     for &d in docs {
                         *doc_score.entry(d).or_default() += w * idf;
+                        if w < 2.0 {
+                            // how many of the query's words this page carries at all
+                            *coverage.entry(d).or_default() += 1;
+                        }
                     }
                 }
             }
@@ -384,25 +389,43 @@ impl DocsIndex {
                     s += 12.0;
                 }
             }
+            let mut matched = 0u32;
             for t in terms {
                 if t.len() < 3 {
                     continue;
                 }
+                // How rare the word is here says how much a name match means: every page of a
+                // library mentions "value" and "points", so an object named for one is not the
+                // answer to a question about one. Without this, `numpy.char.join` beat
+                // `numpy.stack` for "join a sequence of arrays".
+                let word_weight = (self.idf_of(t) / 3.0).min(1.0);
                 if last == t {
-                    s += 6.0;
+                    s += 6.0 * word_weight;
+                    matched += 1;
                 } else if words.iter().any(|w| w == t) {
-                    s += 3.0;
+                    s += 3.0 * word_weight;
+                    matched += 1;
                 } else if t.len() >= 4 && last.contains(t.as_str()) {
-                    s += 1.5;
+                    s += 1.5 * word_weight;
                 } else if parts.iter().any(|p| p == t) {
-                    s += 0.8;
+                    s += 0.8 * word_weight;
+                } else if words.iter().any(|w| is_abbreviation(w, t)) {
+                    // docs abbreviate in names and spell out in prose: hist/histogram,
+                    // eig/eigenvalues, interp/interpolate, quad/quadrature
+                    s += 4.0 * word_weight;
+                    matched += 1;
                 }
+            }
+            if matched > 1 {
+                // covering more of the question is worth more than matching one word harder
+                s *= 1.0 + 0.5 * (matched - 1) as f64;
             }
             if s > 0.0 {
                 // canonical, shallow names first: `numpy.prod` before `numpy.ma.MaskedArray.prod`
                 s += 1.5 / parts.len() as f64;
-                // the page's own text relevance breaks ties between same-name objects
-                s += 0.15 * doc_score.get(&o.doc).copied().unwrap_or(0.0);
+                // The page says what the object is for, and breaks ties between same-name
+                // objects; a name-only match is a guess about intent.
+                s += 0.5 * doc_score.get(&o.doc).copied().unwrap_or(0.0);
                 hits.push(DocHit {
                     url: format!("{}#{}", self.page_url(o.doc, link), o.anchor),
                     title: o.full.clone(),
@@ -413,7 +436,8 @@ impl DocsIndex {
         }
         let wanted: Vec<String> = dotted.iter().map(|d| fold_name(d)).collect();
         for (&d, &s) in &doc_score {
-            let mut score = s * 0.5 * self.len_norm(d);
+            let cov = coverage.get(&d).copied().unwrap_or(0) as f64;
+            let mut score = (s * 0.5 + 0.8 * cov) * self.len_norm(d);
             let docname = &self.docnames[d];
             let base = fold_name(
                 docname
@@ -464,6 +488,15 @@ impl DocsIndex {
             }
         }
         out
+    }
+
+    /// idf of a query word in this index: a term every page mentions carries no evidence.
+    fn idf_of(&self, term: &str) -> f64 {
+        let n = self.docnames.len() as f64;
+        Self::stem_hits(&self.terms, term)
+            .first()
+            .map(|docs| (1.0 + n / (1.0 + docs.len() as f64)).ln())
+            .unwrap_or(0.0)
     }
 
     /// BM25 saturation with tf held at 1: a page twice as long scores half as much for the same
@@ -525,6 +558,15 @@ fn is_story_page(docname: &str) -> bool {
     ]
     .iter()
     .any(|t| p.contains(t))
+}
+
+/// Whether a name word and a query word are the same word abbreviated, in either direction:
+/// `hist`/`histogram`, `eig`/`eigenvalues`, `interp`/`interpolate`, `quad`/`quadrature`.
+fn is_abbreviation(word: &str, term: &str) -> bool {
+    if word.len() < 3 || term.len() < 4 || word == term {
+        return false;
+    }
+    term.starts_with(word) || word.starts_with(term)
 }
 
 /// Lower-cased words of an API name: `JSONHandler` -> [json, handler],
@@ -660,6 +702,12 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
                     terms.extend(part.split('_').filter(|p| p.len() >= 3).map(str::to_string));
                 }
             }
+        }
+        // A hyphen inside a name is one word, not two: "p-values" is `combine_pvalues`, and split
+        // into "p" and "values" it hijacked the query, because every API page says "values".
+        let joined = low.replace('-', "");
+        if low.contains('-') && joined.len() >= 4 && !DOC_STOP.contains(&joined.as_str()) {
+            terms.push(joined);
         }
     }
     terms.dedup();

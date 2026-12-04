@@ -2210,7 +2210,10 @@ pub async fn discover(
         // galleries crowd natural-language questions for the same reason.
         c.score += docs_url_prior(&c.url, &symbols);
         if c.method == "sphinx_index" {
-            // a hit ranked inside the library's own API index beats a page that mentions the words
+            // The index is the only adapter that knows a page is the entry for a symbol, so its
+            // candidates carry a small edge. A constant is all it can be: adding the same amount to
+            // every candidate of the adapter does not reorder them, and their own order is already
+            // the ranking work done inside src/docs.rs.
             c.score += 0.10;
         }
         c.score = (c.score * 10000.0).round() / 10000.0;
