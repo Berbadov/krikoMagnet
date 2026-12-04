@@ -20,7 +20,7 @@ import time
 
 import magnet_client as magnet
 
-from coding.agent_code import CheckUnavailable, best_passages, check_all, extract_code, find_api
+from coding.agent_code import CheckUnavailable, best_passages, check_all, extract_code, find_api, probe
 
 TOOLS = [
     {"type": "function", "function": {
@@ -168,9 +168,19 @@ class Harness:
             return (f"The automatic check could not run ({e}). This is NOT a pass: nothing was verified. "
                     "Check the code against the documentation yourself, and do not claim it is correct.")
         if not issues:
-            return (f"Syntax, imports, attribute names, keyword arguments and types are consistent with the installed "
-                    f"{pin}, and calling the function with invented inputs did not crash. This still says nothing "
-                    "about whether the values it returns are right. Re-read the task before you answer.")
+            head = (f"Syntax, imports, attribute names, keyword arguments and types are consistent with the installed "
+                    f"{pin}, and it ran.")
+            try:
+                rec = probe(p, code)
+            except CheckUnavailable:
+                return head + " No behaviour was exercised, so this is not evidence that it is right."
+            if rec.get("ok") and rec.get("value"):
+                # The values are the model's own output on inputs nobody asserted anything about, so this
+                # leaks nothing; but "it returned [1, 2]" is what a wrong answer dies against.
+                return (head + " Called with invented inputs it returned:\n" + rec["value"]
+                        + "\n\nCompare that with what the task asks for, and fix it if the task asks for "
+                          "something else. A check that does not crash is not an answer that is right.")
+            return head + " No behaviour was exercised, so this is not evidence that it is right."
         head = ("Problems found when running the code"
                 if any("running the code failed" in i for i in issues) else f"Problems found against the installed {pin}")
         return head + ":\n- " + "\n- ".join(issues)

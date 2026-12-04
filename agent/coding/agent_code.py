@@ -600,17 +600,29 @@ if out is None and "none" not in str(sig.return_annotation).lower():
     print(json.dumps({"ok": False, "error": fname + "(...) returned None, but it is declared to return "
                       + str(sig.return_annotation)[:80]}))
     raise SystemExit
-print(json.dumps({"ok": True, "returned": type(out).__name__}))
+def brief(o):
+    try:
+        text = repr(o)
+    except Exception:
+        text = "<no repr>"
+    return " ".join(text.split())[:240]
+print(json.dumps({"ok": True, "returned": type(out).__name__, "value": brief(out)}))
 '''
 
 
-def smoke(p: dict, code: str) -> list[str]:
-    """Call the function the problem defines, once, with invented inputs. Crashes only."""
+def probe(p: dict, code: str) -> dict:
+    """Run the candidate once with invented inputs and report what happened.
+
+    `{"ok": True, "value": <repr of the return value>}` or `{"ok": False, "error": ...}`.
+    The value is the model's own output under inputs nobody asserted anything about, so it gives the
+    hidden test away to no one; but "it returned [1, 2]" is the kind of evidence a wrong answer dies
+    against, where "no problems found" is not.
+    """
     import tempfile
 
     m = re.search(r"^def\s+(\w+)", p["starting_code"], re.M)
     if not m:
-        return []
+        return {"ok": True, "value": ""}
     py = _venv(p)
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "cand.py")
@@ -618,15 +630,21 @@ def smoke(p: dict, code: str) -> list[str]:
         try:
             r = subprocess.run([py, "-c", SMOKE, src, m.group(1)], capture_output=True, text=True, timeout=120,
                                cwd=d, env=gc.sandbox_env(d))
-        except Exception:
-            return []  # a probe that cannot run is not a finding; the static checks still speak
+        except Exception as e:
+            raise CheckUnavailable(f"the code could not be run at all: {e!r}") from e
         tail = r.stdout.strip().splitlines()
         if not tail:
-            return []
+            raise CheckUnavailable("the code could not be run at all: "
+                                   f"{(r.stderr or r.stdout).strip()[-200:] or 'no output'}")
         try:
-            rec = json.loads(tail[-1])
-        except ValueError:
-            return []
+            return json.loads(tail[-1])
+        except ValueError as e:
+            raise CheckUnavailable(f"the code could not be run at all: {tail[-1][:200]}") from e
+
+
+def smoke(p: dict, code: str) -> list[str]:
+    """Anything wrong that only shows up when the code is called."""
+    rec = probe(p, code)
     return [] if rec.get("ok") else [f"running the code failed: {rec.get('error')}"]
 
 
