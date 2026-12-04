@@ -118,9 +118,11 @@ _PARAM = re.compile(r"<parameter=(\w+)>\n?(.*?)\n?</parameter>", re.S)
 
 
 class Harness:
-    def __init__(self, engine, template, max_turns: int = 10, think_tokens: int = 3072, repairs: int = 2):
+    def __init__(self, engine, template, max_turns: int = 10, think_tokens: int = 3072, repairs: int = 2,
+                 max_searches: int = 4, max_fetches: int = 3):
         self.engine, self.t = engine, template
         self.max_turns, self.think_tokens, self.repairs = max_turns, think_tokens, repairs
+        self.max_searches, self.max_fetches = max_searches, max_fetches
 
     def _gen(self, messages: list[dict]) -> dict:
         prompt = self.t.render(messages=messages, tools=TOOLS, add_generation_prompt=True, enable_thinking=True,
@@ -206,7 +208,7 @@ class Harness:
         log: list[dict] = []
         transcript: list[dict] = []  # every turn's full output, thinking included, and what came back
         code, nudged, repairs, toks, llm_s, last_call = "", False, 0, 0, 0.0, ("", "")
-        nocode_asked, repeats = False, 0
+        nocode_asked, repeats, searches, fetches = False, 0, 0, 0
         n_msgs = len(msgs)
         for turn in range(self.max_turns):
             if transcript:
@@ -237,12 +239,29 @@ class Harness:
                     break
                 last_call = (name, repr(sorted(args.items())))
                 if name == "search_docs":
+                    searches += 1
+                    if searches > self.max_searches:
+                        # A model that keeps rephrasing the same search is not learning from the
+                        # answers: one run issued six searches, each returning the same page, and
+                        # never wrote code at all.
+                        log.append({"tool": name, "capped": True, "query": args.get("query", "")})
+                        msgs.append({"role": "assistant", "content": visible[:call.start()].strip()})
+                        msgs.append({"role": "tool", "content": "You have searched four times and the pages are "
+                                     "above. Write the code for the task now, in one ```python block."})
+                        continue
                     t0 = time.time()
                     result = self.search(p, args.get("query", ""))
                     log.append({"tool": name, "query": args.get("query", ""), "s": time.time() - t0,
                                 "found": not result.startswith("No ")})
                 elif name == "fetch_page":
                     url = args.get("url", "").strip()
+                    fetches += 1
+                    if fetches > self.max_fetches:
+                        log.append({"tool": name, "capped": True, "url": url})
+                        msgs.append({"role": "assistant", "content": visible[:call.start()].strip()})
+                        msgs.append({"role": "tool", "content": "You have read enough pages. Write the code for the "
+                                     "task now, in one ```python block."})
+                        continue
                     t0 = time.time()
                     page = magnet.fetch(url, max_chars=24000)
                     if page.get("ok"):
