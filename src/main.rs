@@ -1,5 +1,6 @@
 mod confidence;
 mod discover;
+mod docs;
 mod extract;
 mod http;
 mod index;
@@ -829,6 +830,10 @@ fn mcp_tool_defs() -> Value {
                     "k": { "type": "integer", "default": 5, "minimum": 1, "maximum": 10 },
                     "lang": { "type": ["string", "null"], "enum": ["en", "tr", null] },
                     "fetch": { "type": "boolean", "default": true },
+                    "include_text": {
+                        "type": "boolean", "default": false,
+                        "description": "Add each page's extracted text (`clean_markdown`) to the result rows. Off by default because it makes responses large; coding agents that read the docs themselves want it."
+                    },
                     "prefer_domains": {
                         "type": "array", "items": { "type": "string" }, "maxItems": MAX_HINT_DOMAINS,
                         "description": "Domains to rank up for this request only, e.g. from a profile kept on the user's device. Never stored or logged."
@@ -847,7 +852,9 @@ fn mcp_tool_defs() -> Value {
                 "type": "object",
                 "required": ["url"],
                 "properties": {
-                    "url": { "type": "string", "description": "Absolute http(s) URL to fetch." }
+                    "url": { "type": "string", "description": "Absolute http(s) URL to fetch." },
+                    "max_chars": { "type": "integer", "default": 8000, "minimum": 1, "maximum": 40000,
+                                   "description": "Extracted text to return, in characters." }
                 }
             }
         },
@@ -894,6 +901,10 @@ async fn mcp_search(
         }
     };
     let fetch = args.get("fetch").and_then(|v| v.as_bool()).unwrap_or(true);
+    let include_text = args
+        .get("include_text")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let domains = |key: &str| -> Result<Vec<String>, String> {
         let err = || format!("{key} must be an array of domain strings");
         match args.get(key) {
@@ -937,7 +948,7 @@ async fn mcp_search(
             .filter(|s| !s.is_empty())
             .or_else(|| item["snippet"].as_str())
             .unwrap_or("");
-        rows.push(json!({
+        let mut row = json!({
             "rank": idx + 1,
             "title": clip_ws(item["title"].as_str().unwrap_or(""), 160),
             "url": u,
@@ -948,7 +959,12 @@ async fn mcp_search(
             "fetched": item["status"].as_u64() == Some(200),
             "status": item["status"],
             "source": item["source"],
-        }));
+        });
+        if include_text {
+            // A coding agent reads the page itself; 20k characters is several doc pages of prose.
+            row["clean_markdown"] = json!(text.chars().take(20_000).collect::<String>());
+        }
+        rows.push(row);
     }
 
     if let Some(ref want_lang) = lang {
@@ -1020,7 +1036,12 @@ async fn mcp_fetch(args: &Value, searcher: &Arc<Searcher>) -> Result<Value, Stri
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("url must be an absolute http(s) URL".into());
     }
-    Ok(searcher.fetch_one_page(raw).await)
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, crate::server::MAX_FETCH_CHARS))
+        .unwrap_or(8000);
+    Ok(searcher.fetch_page_clipped(raw, max_chars).await)
 }
 
 async fn mcp_health(args: &Value, searcher: &Arc<Searcher>) -> Result<Value, String> {

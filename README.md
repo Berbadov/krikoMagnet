@@ -25,15 +25,24 @@ Rewritten as a single minimal Rust binary (`magnet`) with Bun TypeScript tooling
    authority prior + exponential freshness + discovery score.
 4. **Fetch & Extract** ([src/http.rs](src/http.rs), [src/extract.rs](src/extract.rs)) —
    honest `KrikoMagnet/0.2` user agent, `robots.txt` enforced and cached, >=1 s
-   per host + `Crawl-delay`, conditional GET, `Retry-After` backoff, pure-Rust
-   Readability + SSR/JSON-LD prose extraction, and SQLite WAL caches.
+   per host + `Crawl-delay` between content requests (`robots.txt` itself is read
+   first and does not start that interval), conditional GET, `Retry-After` backoff,
+   pure-Rust Readability + SSR/JSON-LD prose extraction, and SQLite WAL caches.
 5. **Serve & MCP** ([src/main.rs](src/main.rs), [src/server.rs](src/server.rs)) —
-   CLI, Axum HTTP server (`POST /search`, `GET /health`, `GET /metrics`,
+   CLI, Axum HTTP server (`POST /search`, `POST /fetch`, `GET /health`, `GET /metrics`,
    `POST /cache/clear-queries`, `POST /learn`, `GET /learn/stats`), and stdio
-   MCP server (`magnet_search`, `magnet_fetch`, `magnet_health`).
+   MCP server (`magnet_search`, `magnet_fetch`, `magnet_health`; `magnet_search` takes
+   `include_text` and `magnet_fetch` takes `max_chars` for clients that read the page
+   themselves, e.g. the coding agent).
 6. **Learn** ([src/learn.rs](src/learn.rs)) — anonymous, k-gated aggregates
    about products and sources improve ranking and grow the index; see
    [Learning and privacy](#learning-and-privacy).
+
+## Small-model agent prototype
+
+[agent/](agent/README.md) pairs a 2B model (CPU, 1.7 GB) with Magnet retrieval. On PopQA and
+NQ-open it beats 7B and 14B models answering from memory by 18–20 points. Benchmarks
+and caveats are in [agent/README.md](agent/README.md).
 
 ## Quick Start
 
@@ -347,26 +356,26 @@ be sold, shared for advertising, or used for ad targeting or profiling.
 Measured on branch `rewrite/rust` (`magnet v0.3.0`, release build) across the
 60-query EN/TR evaluation suite ([eval/queries.jsonl](eval/queries.jsonl), 59
 judged) using honest `KrikoMagnet/0.2` HTTP requests with `robots.txt`
-enforcement and `>=1 s` per-host rate limiting (`0` robots violations, `2.3%`
-soft/hard block rate, `$0.0000` search API cost).
+enforcement and `>=1 s` per-host rate limiting between content requests (`0`
+robots violations, `2.3%` soft/hard block rate, `$0.0000` search API cost).
 
 ### End-to-End IR, Latency & Extraction (`59` Judged Queries, Top-5)
 
-Run via `bun run eval/eval.ts --fresh --pro` (`budget=0ms`, cold HTTP fetches ->
+Run via `bun run eval/eval.ts --fresh` (`budget=0ms`, cold HTTP fetches ->
 warm fetch cache -> warm query cache):
 
 | Metric | Result |
 |---|---|
 | Judged queries | `59` (`31` EN / `28` TR) |
-| **Hit@1 / Hit@3 / Hit@5** | `62.7%` / `86.4%` / `93.2% [86.4–98.3%]` |
-| **MRR@5 (95% CI)** | `0.745 [0.655–0.832]` |
-| **nDCG@1 / nDCG@3 / nDCG@5 (95% CI)** | `0.627` / `0.678` / `0.730 [0.650–0.807]` |
-| **Precision@5 / Domain-Hit@5** | `0.264` / `98.3%` |
-| Cold latency (`p50 / p90 / p95 / p99`) | `5905 / 12878 / 16945 / 18200 ms` (`0.15 QPS`) |
-| Warm-fetch latency (`p50 / p95 / p99`) | `333 / 4435 / 6291 ms` (`0.9 QPS`) |
-| Warm query-cache (`p50 / p95 / p99`) | `1.5 / 3.9 / 6.3 ms` (`545 QPS`) |
-| Extraction (`median chars / <300 short rate`) | `5258 chars` / `0.0%` |
-| Language slice (`EN` / `TR` Hit@5 · nDCG@5) | EN `100.0% · 0.750` / TR `85.7% · 0.709` |
+| **Hit@1 / Hit@3 / Hit@5** | `71.2%` / `88.1%` / `94.9% [88.1–100.0%]` |
+| **MRR@5 (95% CI)** | `0.797 [0.712–0.879]` |
+| **nDCG@1 / nDCG@3 / nDCG@5 (95% CI)** | `0.712` / `0.725` / `0.772 [0.689–0.847]` |
+| **Precision@5 / Domain-Hit@5** | `0.268` / `96.6%` |
+| Cold latency (`p50 / p90 / p95 / p99`) | `3064 / 7399 / 7829 / 14138 ms` (`0.27 QPS`) |
+| Warm-fetch latency (`p50 / p95 / p99`) | `199 / 3173 / 5637 ms` (`1.3 QPS`) |
+| Warm query-cache (`p50 / p95 / p99`) | `3.9 / 5.8 / 6.0 ms` (`258 QPS`) |
+| Extraction (`median chars / <300 short rate`) | `5292 chars` / `0.0%` |
+| Language slice (`EN` / `TR` Hit@5 · nDCG@5) | EN `100.0% · 0.771` / TR `89.3% · 0.772` |
 
 ### Head-to-Head Provider Benchmark (`--providers all --limit 50`, `budget=15s`)
 

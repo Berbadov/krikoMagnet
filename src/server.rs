@@ -23,6 +23,7 @@ use crate::{env_num, log};
 const ROUTES: &[&str] = &[
     "/health",
     "/search",
+    "/fetch",
     "/metrics",
     "/cache/clear-queries",
     "/learn",
@@ -31,6 +32,7 @@ const ROUTES: &[&str] = &[
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_LEARN_BODY_BYTES: usize = 1024 * 1024;
 const MAX_K: usize = 20;
+pub(crate) const MAX_FETCH_CHARS: usize = 100_000;
 const MAX_BUDGET_MS: u64 = 120_000;
 const MAX_RATE_KEYS: usize = 10_000;
 
@@ -178,6 +180,13 @@ fn default_true() -> bool {
 }
 
 #[derive(Deserialize)]
+struct HttpFetchReq {
+    url: String,
+    /// Extracted characters to return (default 8000, at most 100000).
+    max_chars: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct HealthParams {
     #[serde(default)]
     probe: bool,
@@ -313,6 +322,23 @@ async fn search(State(st): State<Arc<AppState>>, Json(req): Json<HttpSearchReq>)
     let mut resp = Json(payload).into_response();
     resp.extensions_mut().insert(LogFields(fields));
     resp
+}
+
+/// Polite single-page fetch + extraction (same as `magnet fetch` / `magnet_fetch`):
+/// robots.txt, per-host delay, fetch cache. Lets agents read a page they found
+/// elsewhere (e.g. a local title index) through Magnet's fetcher.
+async fn fetch(State(st): State<Arc<AppState>>, Json(req): Json<HttpFetchReq>) -> Response {
+    let url = req.url.trim().to_string();
+    let parsed = url::Url::parse(&url);
+    if url.len() > 2048 || !matches!(parsed.as_ref().map(|u| u.scheme()), Ok("http" | "https")) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "url must be an http(s) URL up to 2048 characters",
+        );
+    }
+    let max_chars = req.max_chars.unwrap_or(8000).clamp(1, MAX_FETCH_CHARS);
+    let s = st.searcher.clone();
+    isolate(async move { s.fetch_page_clipped(&url, max_chars).await }).await
 }
 
 fn search_fields(p: &Value, query: &str) -> Value {
@@ -459,6 +485,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/search", post(search))
+        .route("/fetch", post(fetch))
         .route("/metrics", get(metrics))
         .route("/cache/clear-queries", post(clear_queries))
         .route(
@@ -611,6 +638,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status(bad_k), 400);
+        let fetch_no_tok = c
+            .post(format!("{base}/fetch"))
+            .json(&json!({"url": "https://example.com/"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(fetch_no_tok), 401);
+        for bad in ["file:///etc/passwd", "not a url", "ftp://example.com/x"] {
+            let r = c
+                .post(format!("{base}/fetch"))
+                .bearer_auth("secret")
+                .json(&json!({ "url": bad }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(status(r), 400, "{bad}");
+        }
         let big = json!({"query": "x".repeat(4096)});
         let too_big = c
             .post(format!("{base}/search"))

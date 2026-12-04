@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,6 +27,37 @@ use crate::text::{ranker_query, sha16, unslug};
 
 pub const QUERY_TTL_S: f64 = 6.0 * 3600.0;
 pub const CONTENT_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
+
+/// Bump when routing changes what a query returns, so cached results from before are not served.
+const QUERY_CACHE_GEN: u32 = 5;
+
+/// Identity of the binary answering the query: its size and modification time.
+///
+/// The cache outlives the build, so without this a rebuilt engine keeps serving the answers of the
+/// previous one. That is not a theoretical problem: it silently made two rounds of ranking work
+/// measure the old code. Bumping `QUERY_CACHE_GEN` by hand covers deliberate routing changes; this
+/// covers everything else.
+fn build_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        std::env::current_exe()
+            .and_then(|exe| exe.metadata())
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|t| {
+                let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                format!("{}.{:09}", since.as_secs(), since.subsec_nanos())
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn query_key(k: usize, query: &str) -> String {
+    sha16(&format!(
+        "registry|g{QUERY_CACHE_GEN}|{}|{k}|{query}",
+        build_id()
+    ))
+}
 
 pub struct PipelineCache {
     conn: Mutex<Connection>,
@@ -409,7 +440,7 @@ impl Searcher {
         hints: &Hints,
     ) -> Value {
         let t0 = Instant::now();
-        let qh = sha16(&format!("registry|{k}|{query}"));
+        let qh = query_key(k, query);
         let cacheable = fetch_pages && hints.is_empty();
         if cacheable
             && let Some(cached_raw) = self.cache.get_query(&qh)
@@ -693,6 +724,11 @@ impl Searcher {
     }
 
     pub async fn fetch_one_page(&self, raw_url: &str) -> Value {
+        self.fetch_page_clipped(raw_url, 8000).await
+    }
+
+    /// Like `fetch_one_page`, returning up to `max_chars` of extracted text.
+    pub async fn fetch_page_clipped(&self, raw_url: &str, max_chars: usize) -> Value {
         let res = self.fetcher.get(raw_url, GetOpts::default()).await;
         if res.robots_skipped {
             return json!({
@@ -737,8 +773,8 @@ impl Searcher {
         {
             ts.record_fetch_verdict(&res.final_url, verdict);
         }
-        let truncated = chars > 8000;
-        let clipped: String = text.chars().take(8000).collect();
+        let truncated = chars > max_chars;
+        let clipped: String = text.chars().take(max_chars).collect();
         json!({
             "url": raw_url,
             "final_url": res.final_url,
@@ -886,7 +922,19 @@ async fn fetch_many(
     for u in urls.iter().cloned() {
         let f = fetcher.clone();
         set.spawn(async move {
-            let res = f.get(&u, GetOpts::default()).await;
+            let res = f
+                .get(
+                    &u,
+                    GetOpts {
+                        // A page that has not answered in 10 s is not going to make a better
+                        // result, and three retries would hold every other result behind it.
+                        // Discovery keeps the longer default; there the fetch is the only source.
+                        timeout_s: 10.0,
+                        retries: 1,
+                        ..GetOpts::default()
+                    },
+                )
+                .await;
             if res.robots_skipped {
                 return (
                     u,
@@ -1087,7 +1135,7 @@ sites:
         assert_eq!(unlearned["plan"]["learned"], 0);
         assert!(unlearned["results"].as_array().unwrap().is_empty());
 
-        let qh = sha16(&format!("registry|5|{q}"));
+        let qh = query_key(5, q);
         let seeded = r#"{"results":[],"plan":{}}"#;
         searcher.cache.set_query(&qh, seeded);
         let with_hints = searcher.search(q, 5, true, None, &hints).await;

@@ -439,7 +439,7 @@ sites:
   - id: stackoverflow
     name: Stack Overflow
     domain: api.stackexchange.com
-    topics: [general]
+    topics: [general, code]
     language: en
     region: global
     priority: 20
@@ -456,6 +456,338 @@ sites:
         probes: 1
         max_results: 10
     notes: "Same API host as mathstackexchange with site=stackoverflow; bodies come from the API."
+
+  # ---- API documentation (version-exact Sphinx searchindex.js) ----
+  # Routed only when a query names the package (`scipy==1.9.2 ...`); see src/docs.rs.
+  # Root templates are tried in order; {version}/{minor}/{major} come from the pin.
+  - id: docs-scipy
+    name: SciPy docs
+    domain: docs.scipy.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: scipy
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://docs.scipy.org/doc/scipy-{version}/"
+          - "https://docs.scipy.org/doc/scipy/"
+        max_results: 8
+
+  - id: docs-numpy
+    name: NumPy docs
+    domain: numpy.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: numpy
+    aliases: [np]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://numpy.org/doc/{minor}/"
+          - "https://numpy.org/doc/stable/"
+        max_results: 8
+
+  - id: docs-sklearn
+    name: scikit-learn docs
+    domain: scikit-learn.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: scikit-learn
+    aliases: [sklearn]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://scikit-learn.org/{minor}/"
+          - "https://scikit-learn.org/stable/"
+        max_results: 8
+
+  - id: docs-pandas
+    name: pandas docs
+    domain: pandas.pydata.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: pandas
+    aliases: [pd]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://pandas.pydata.org/pandas-docs/version/{version}/"
+          - "https://pandas.pydata.org/pandas-docs/version/{minor}/"
+          - "https://pandas.pydata.org/docs/"
+        max_results: 8
+
+  - id: docs-networkx
+    name: NetworkX docs
+    domain: networkx.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: networkx
+    aliases: [nx]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://networkx.org/documentation/networkx-{minor}/"
+          - "https://networkx.org/documentation/stable/"
+        max_results: 8
+
+  - id: docs-pytest
+    name: pytest docs
+    domain: docs.pytest.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: pytest
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://docs.pytest.org/en/{minor}.x/"
+          - "https://docs.pytest.org/en/stable/"
+        max_results: 8
+
+  - id: docs-seaborn
+    name: seaborn docs
+    domain: seaborn.pydata.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: seaborn
+    aliases: [sns]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://seaborn.pydata.org/archive/{minor}/"
+          - "https://seaborn.pydata.org/"
+        max_results: 8
+
+  - id: docs-matplotlib
+    name: Matplotlib docs
+    domain: matplotlib.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: matplotlib
+    aliases: [plt]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://matplotlib.org/{version}/"
+          - "https://matplotlib.org/stable/"
+        max_results: 8
+
+  - id: docs-flask
+    name: Flask docs
+    domain: flask.palletsprojects.com
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: flask
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://flask.palletsprojects.com/en/{minor}.x/"
+          - "https://flask.palletsprojects.com/en/stable/"
+        url_template: "{root}{docname}/"
+        max_results: 8
+
+  - id: docs-jinja
+    name: Jinja docs
+    domain: jinja.palletsprojects.com
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: jinja2
+    aliases: [jinja]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://jinja.palletsprojects.com/en/{minor}.x/"
+          - "https://jinja.palletsprojects.com/en/stable/"
+        url_template: "{root}{docname}/"
+        max_results: 8
+
+  - id: docs-falcon
+    name: Falcon docs
+    domain: falcon.readthedocs.io
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: falcon
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://falcon.readthedocs.io/en/{version}/"
+          - "https://falcon.readthedocs.io/en/stable/"
+        max_results: 8
+
+  - id: docs-tornado
+    name: Tornado docs
+    domain: www.tornadoweb.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: tornado
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://www.tornadoweb.org/en/branch{minor}/"
+          - "https://www.tornadoweb.org/en/stable/"
+        max_results: 8
+
+  - id: docs-nltk
+    name: NLTK docs
+    domain: www.nltk.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: nltk
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://www.nltk.org/"
+        max_results: 8
+
+  - id: docs-pillow
+    name: Pillow docs
+    domain: pillow.readthedocs.io
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: PIL
+    aliases: [pillow]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://pillow.readthedocs.io/en/{version}/"
+          - "https://pillow.readthedocs.io/en/latest/"
+        max_results: 8
+
+  - id: docs-sympy
+    name: SymPy docs
+    domain: docs.sympy.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: sympy
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://docs.sympy.org/{minor}/"
+          - "https://docs.sympy.org/latest/"
+        max_results: 8
+
+  - id: docs-librosa
+    name: librosa docs
+    domain: librosa.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: librosa
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://librosa.org/doc/{version}/"
+          - "https://librosa.org/doc/latest/"
+        max_results: 8
+
+  - id: docs-sphinx
+    name: Sphinx docs
+    domain: www.sphinx-doc.org
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: sphinx
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://www.sphinx-doc.org/en/{minor}.x/"
+          - "https://www.sphinx-doc.org/en/master/"
+        max_results: 8
+
+  - id: docs-requests
+    name: Requests docs
+    domain: requests.readthedocs.io
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: requests
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://requests.readthedocs.io/en/latest/"
+        max_results: 8
+
+  - id: docs-xarray
+    name: xarray docs
+    domain: docs.xarray.dev
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: xarray
+    aliases: [xr]
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://docs.xarray.dev/en/v{version}/"
+          - "https://docs.xarray.dev/en/stable/"
+        max_results: 8
+
+  - id: docs-pylint
+    name: Pylint docs
+    domain: pylint.readthedocs.io
+    topics: [docs, code]
+    language: en
+    region: global
+    priority: 50
+    timeout_s: 20
+    library: pylint
+    methods:
+      - type: sphinx_index
+        urls:
+          - "https://pylint.readthedocs.io/en/latest/"
+        max_results: 8
 
 open_web:
   # Best-effort open-web fallback, used only when the registry returns nothing.

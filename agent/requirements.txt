@@ -1,0 +1,8 @@
+# CPU-only. For a faster native build of llama.cpp:
+#   CMAKE_ARGS="-DGGML_NATIVE=ON" pip install --no-binary llama-cpp-python llama-cpp-python
+llama-cpp-python==0.3.38
+fastembed>=0.7
+rank_bm25>=0.2.2
+numpy
+datasets
+huggingface_hub

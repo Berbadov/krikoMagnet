@@ -323,6 +323,8 @@ pub struct GetOpts {
     pub use_cache: bool,
     pub timeout_s: f64,
     pub conditional: bool,
+    /// Retries after the first attempt. A result page is worth one more try, not three.
+    pub retries: usize,
 }
 
 impl Default for GetOpts {
@@ -332,6 +334,7 @@ impl Default for GetOpts {
             use_cache: true,
             timeout_s: 25.0,
             conditional: false,
+            retries: MAX_RETRIES,
         }
     }
 }
@@ -555,8 +558,9 @@ impl Fetcher {
             return p;
         }
         let robots_url = format!("{origin}/robots.txt");
-        let host = host_of(&robots_url);
-        self.limiter.wait(&host, None).await;
+        // Not paced, and it does not start the host's interval: robots.txt has to be read before
+        // the resource it governs, so pacing the pair only adds a second to every new host. Every
+        // other request still keeps >=1 s per host between itself and the previous one.
         let mut hdrs = HashMap::new();
         hdrs.insert("User-Agent".into(), USER_AGENT.into());
         let resp = {
@@ -652,7 +656,7 @@ impl Fetcher {
 
         let host = host_of(url);
         let timeout = Duration::from_secs_f64(opts.timeout_s.max(1.0));
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 0..=opts.retries {
             self.limiter.wait(&host, crawl_delay).await;
             let resp = {
                 let _perm = self.sem.acquire().await.unwrap();
@@ -664,7 +668,7 @@ impl Fetcher {
                     out.error = Some(err.chars().take(200).collect());
                     out.status = None;
                     out.status_tag = "ERR".to_string();
-                    if attempt < MAX_RETRIES {
+                    if attempt < opts.retries {
                         self.stats.retries.fetch_add(1, Ordering::Relaxed);
                         let jitter: f64 = rand::rng().random_range(0.75..=1.0);
                         let wait = (1.0 + attempt as f64) * jitter;
@@ -705,7 +709,7 @@ impl Fetcher {
             out.headers = raw.headers;
             out.final_url = raw.final_url;
 
-            if matches!(raw.status, 429 | 500 | 502 | 503 | 504) && attempt < MAX_RETRIES {
+            if matches!(raw.status, 429 | 500 | 502 | 503 | 504) && attempt < opts.retries {
                 let ra = retry_after_seconds(
                     out.headers.get("retry-after").map(String::as_str),
                     now_epoch(),

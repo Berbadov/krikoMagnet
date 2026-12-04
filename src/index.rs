@@ -868,6 +868,8 @@ mod tests {
             timeout_s: None,
             index_max_age_days: None,
             index_max_children: None,
+            library: None,
+            aliases: Vec::new(),
             methods: vec![],
         };
         let entries = vec![

@@ -983,6 +983,7 @@ pub async fn run_site(
             "api" => run_api(site, method, query, fetcher).await,
             "json_search" => run_json_search(site, method, query, fetcher).await,
             "url_pattern" => run_url_pattern(site, method, query),
+            "sphinx_index" => run_sphinx_index(site, method, query, fetcher).await,
             _ => continue,
         };
         let has_cands = !outcome.candidates.is_empty();
@@ -1511,6 +1512,87 @@ async fn run_json_search(
     }
 }
 
+/// Version-exact docs search: fetch the doc root's Sphinx `searchindex.js`
+/// (first root template that serves one) and rank pages and API objects.
+async fn run_sphinx_index(
+    site: &Site,
+    method: &Method,
+    query: &str,
+    fetcher: &Fetcher,
+) -> AdapterOutcome {
+    let names = site.library_names();
+    let q = crate::docs::parse_query(query, &names);
+    let mut out = AdapterOutcome {
+        site: site.id.clone(),
+        method: "sphinx_index".into(),
+        status: "no-results".into(),
+        candidates: Vec::new(),
+        fetched: 0,
+        error: None,
+    };
+    if q.terms.is_empty() && q.dotted.is_empty() {
+        return out;
+    }
+    let link = method
+        .url_template
+        .as_deref()
+        .unwrap_or("{root}{docname}.html");
+    let k = method.max_results.unwrap_or(8);
+    for root in crate::docs::roots(&method.urls, q.version.as_deref()) {
+        let idx = match crate::docs::cached(&root) {
+            Some(i) => i,
+            None => {
+                let res = fetcher
+                    .get(&format!("{root}searchindex.js"), GetOpts::default())
+                    .await;
+                out.fetched += 1;
+                if res.robots_skipped {
+                    out.status = "robots-denied".into();
+                    continue;
+                }
+                if !res.ok() {
+                    continue;
+                }
+                let (text, r) = (res.text, root.clone());
+                let parsed =
+                    tokio::task::spawn_blocking(move || crate::docs::DocsIndex::parse(&text, &r))
+                        .await
+                        .ok()
+                        .flatten();
+                match parsed {
+                    Some(i) => crate::docs::remember(i),
+                    None => {
+                        out.error = Some(format!("unparseable searchindex.js at {root}"));
+                        continue;
+                    }
+                }
+            }
+        };
+        let hits = idx.search(&q.terms, &q.dotted, k, link);
+        if hits.is_empty() {
+            continue;
+        }
+        let top = hits[0].score.max(1e-9);
+        out.candidates = hits
+            .into_iter()
+            .map(|h| Candidate {
+                url: h.url,
+                title: h.title,
+                snippet: h.snippet,
+                published: None,
+                source: site.id.clone(),
+                method: "sphinx_index".into(),
+                // normalised so a docs hit competes with other adapters' 0..1 scores
+                score: h.score / top,
+                body: String::new(),
+            })
+            .collect();
+        out.status = "ok".into();
+        break;
+    }
+    out
+}
+
 fn run_url_pattern(site: &Site, method: &Method, query: &str) -> AdapterOutcome {
     let terms = query_terms(query, false);
     if let Some(limit) = method.max_query_terms
@@ -1792,6 +1874,60 @@ fn indexable(site: &Site, index: Option<&SiteIndex>) -> bool {
     idx.site_pages(&site.id) > 0
 }
 
+fn answers_package_queries(site: &Site) -> bool {
+    site.library.is_some() || site.topics.iter().any(|t| t == "code")
+}
+
+/// Page-level prior for a query that names a dotted API symbol.
+///
+/// Whichever adapter produced a page, the one generated for the symbol itself answers the question,
+/// and release notes / changelogs answer a different one ("what changed") even though they match
+/// the library name and the version number more strongly.
+fn docs_url_prior(url: &str, symbols: &[String]) -> f64 {
+    let fold = |s: &str| {
+        s.split('.')
+            .map(|part| part.trim_start_matches('_'))
+            .collect::<Vec<_>>()
+            .join(".")
+            .to_lowercase()
+    };
+    let path = url.split('#').next().unwrap_or("").to_lowercase();
+    let base = fold(
+        path.rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".html"),
+    );
+    let mut delta = 0.0;
+    if symbols
+        .iter()
+        .any(|s| base == fold(s) || base.ends_with(&format!(".{}", fold(s))))
+    {
+        delta += 0.30;
+    }
+    if ["release", "whatsnew", "changelog", "changes", "news"]
+        .iter()
+        .any(|t| path.contains(t))
+    {
+        delta -= 0.20;
+    } else if [
+        "gallery",
+        "auto_examples",
+        "examples",
+        "tutorial",
+        "user_guide",
+        "howto",
+        "explanation",
+    ]
+    .iter()
+    .any(|t| path.contains(t))
+    {
+        // narrative pages carry many words and one symbol each
+        delta -= 0.10;
+    }
+    delta
+}
+
 fn is_recall_only_site(site: &Site) -> bool {
     site.id == "cpsc"
         || site.id == "guvensizurun"
@@ -1816,11 +1952,22 @@ pub async fn discover(
     let idx_ref = index.map(|a| a.as_ref());
 
     // 1. Index-first domain-agnostic retrieval across all eligible indexed sites.
+    // A query that names a package (`scikit-learn==1.1 SimpleImputer`) only searches docs and
+    // code sites: elsewhere its version numbers and short names match unrelated pages.
+    //
+    // A brand or model in the query cancels that routing. Library aliases collide with ordinary
+    // words in other languages — Turkish "pil" (battery) is Pillow's `PIL` — and a consumer query
+    // routed to the docs would answer with nothing.
+    let brand_context = query_terms(query, false)
+        .iter()
+        .any(|t| BRAND_TERMS.contains(&t.as_str()));
+    let package_query = !brand_context && plan.selected.iter().any(|s| s.library.is_some());
     let mut outcomes: Vec<AdapterOutcome> = Vec::new();
     let indexed_sites: Vec<&Site> = reg
         .sites
         .iter()
         .filter(|s| indexable(s, idx_ref) && (!is_recall_only_site(s) || recall_query))
+        .filter(|s| !package_query || answers_package_queries(s))
         .collect();
 
     if let Some(idx) = index
@@ -1894,7 +2041,10 @@ pub async fn discover(
             })
             .collect()
     };
-    if index_hits < 3 {
+    // docs-routed queries (a package was named) keep the planner's docs + code
+    // sites; padding with encyclopedia/paper sources only adds noise there
+    let docs_routed = live_sites.iter().any(|s| s.library.is_some());
+    if index_hits < 3 && !docs_routed {
         for s in live_pool {
             if s.topics.iter().any(|t| t == "general")
                 && !live_sites.iter().any(|x| x.id == s.id)
@@ -2037,6 +2187,8 @@ pub async fn discover(
     candidates = collapse_paginated(candidates);
     candidates = score_candidates(query, candidates, max_candidates);
 
+    let symbols = crate::docs::parse_query(query, &[]).dotted;
+
     // Apply language affinity, planner alignment, recall authority, and probabilistic source trust AFTER score_candidates
     for c in &mut candidates {
         if let Some(&sl) = site_langs.get(c.source.as_str())
@@ -2053,6 +2205,16 @@ pub async fn discover(
         let dom = base_domain(&c.url);
         if let Some(&p_trust) = trust.get(&dom) {
             c.score += 0.06 * (p_trust - 0.5);
+        }
+        // The prior applies to every query, not only to one that names a symbol: release notes and
+        // galleries crowd natural-language questions for the same reason.
+        c.score += docs_url_prior(&c.url, &symbols);
+        if c.method == "sphinx_index" {
+            // The index is the only adapter that knows a page is the entry for a symbol, so its
+            // candidates carry a small edge. A constant is all it can be: adding the same amount to
+            // every candidate of the adapter does not reorder them, and their own order is already
+            // the ranking work done inside src/docs.rs.
+            c.score += 0.10;
         }
         c.score = (c.score * 10000.0).round() / 10000.0;
     }
@@ -2319,6 +2481,8 @@ mod tests {
             timeout_s: None,
             index_max_age_days: None,
             index_max_children: None,
+            library: None,
+            aliases: Vec::new(),
             methods: vec![Method {
                 kind: "json_search".into(),
                 url: Some("https://api.example.test/search?q={query}&limit=10".into()),
@@ -2360,6 +2524,8 @@ mod tests {
             timeout_s: None,
             index_max_age_days: None,
             index_max_children: None,
+            library: None,
+            aliases: Vec::new(),
             methods: vec![Method {
                 kind: "search".into(),
                 url: Some("https://example.com/search?q={query}".into()),
@@ -2394,6 +2560,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn package_queries_only_reach_docs_and_code_sites() {
+        let site = |id: &str, topic: &str, library: Option<&str>| Site {
+            id: id.into(),
+            name: id.into(),
+            domain: format!("{id}.example"),
+            topics: vec![topic.into()],
+            language: "en".into(),
+            priority: None,
+            timeout_s: None,
+            index_max_age_days: None,
+            index_max_children: None,
+            library: library.map(Into::into),
+            aliases: library
+                .map(|_| vec!["sklearn".to_string()])
+                .unwrap_or_default(),
+            methods: vec![],
+        };
+        let (reviews, so, docs) = (
+            site("reviews", "general", None),
+            site("stackoverflow", "code", None),
+            site("docs-sklearn", "docs", Some("scikit-learn")),
+        );
+        // index pages of review/news sites matched `scikit-learn==1.1 SimpleImputer` on "1.1"
+        assert!(!answers_package_queries(&reviews));
+        assert!(answers_package_queries(&so) && answers_package_queries(&docs));
+
+        let reg = Registry {
+            version: 1,
+            sites: vec![reviews, so, docs],
+            open_web: None,
+            skipped: vec![],
+        };
+        let tr = HashMap::new();
+        let is_pkg = |q: &str| {
+            plan_sites(q, &reg, &tr, 6)
+                .selected
+                .iter()
+                .any(|s| s.library.is_some())
+        };
+        assert!(is_pkg("scikit-learn==1.1 SimpleImputer"));
+        assert!(!is_pkg("best hdmi 2.1 tv"));
+    }
+
     #[tokio::test]
     async fn index_first_finds_arbitrary_topic_without_topic_terms() {
         let dir = std::env::temp_dir().join(format!("magnet-idxfirst-{}", rand::random::<u64>()));
@@ -2421,6 +2631,8 @@ mod tests {
                 timeout_s: None,
                 index_max_age_days: None,
                 index_max_children: None,
+                library: None,
+                aliases: Vec::new(),
                 methods: vec![Method {
                     kind: "sitemap".into(),
                     url: Some("https://plato.stanford.edu/sitemap.xml".into()),
