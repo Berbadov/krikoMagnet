@@ -32,9 +32,15 @@ L.llama_log_set(_LOG_CB, ctypes.c_void_p(0))
 
 
 class KVEngine:
-    def __init__(self, path: str, n_ctx: int = 8192, n_seq: int = 4, threads: int | None = None):
+    def __init__(self, path: str, n_ctx: int = 8192, n_seq: int = 4, threads: int | None = None,
+                 gpu_layers: int | None = None):
         L.llama_backend_init()
         mp = L.llama_model_default_params()
+        # Offload to the GPU by default. On CPU a 3B model takes every core for seconds per turn
+        # and the machine stops responding; N_GPU_LAYERS=0 forces the CPU path on purpose.
+        self.gpu_layers = gpu_layers if gpu_layers is not None else int(os.environ.get("N_GPU_LAYERS", "99"))
+        mp.n_gpu_layers = self.gpu_layers
+        mp.main_gpu = int(os.environ.get("MAIN_GPU", "0"))
         self.model = L.llama_model_load_from_file(path.encode(), mp)
         if not self.model:
             raise RuntimeError(f"cannot load {path}")
@@ -45,7 +51,8 @@ class KVEngine:
         cp.n_ubatch = 512
         cp.n_seq_max = n_seq
         cp.kv_unified = True
-        cp.n_threads = cp.n_threads_batch = threads or os.cpu_count() or 4
+        # Only the work left on the CPU uses these; keep them few so the desktop stays usable.
+        cp.n_threads = cp.n_threads_batch = threads or int(os.environ.get("N_THREADS", "4"))
         self.ctx = L.llama_init_from_model(self.model, cp)
         if not self.ctx:
             raise RuntimeError("cannot create context")

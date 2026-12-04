@@ -1,11 +1,13 @@
 """Heavy retrieval: Magnet pages -> clean passages -> BM25 + dense + cross-encoder rerank.
 
-All of this runs on CPU with small models (bge-small 33M, MiniLM-L6 22M), so the
-"intelligence budget" is spent on finding the right 600 tokens, not on reading
-20 pages with a big model.
+Small models (bge-small 33M, MiniLM-L6 22M) do the ranking, so the "intelligence budget"
+is spent on finding the right 600 tokens, not on reading 20 pages with a big model. The
+reranker takes the GPU when onnxruntime offers one: on CPU it held every core for 18-36s
+per query and locked the machine, on a 3060 the same 120 passages rank in 0.6s.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import time
@@ -94,22 +96,92 @@ def passages_from_results(results: list[dict], max_chars_per_page: int = 30000) 
     return out
 
 
+_dll_dirs_done = False
+
+
+def _cuda_dll_dirs() -> None:
+    """Windows: put the CUDA and cuDNN DLLs where onnxruntime's loader can find them.
+
+    onnxruntime-gpu loads cublasLt and cuDNN when its CUDA provider is imported, and neither is on
+    PATH on a machine that only has the compiler toolkit. The pip wheels ship them inside the venv;
+    CUDA_DLL_DIRS adds any other directory, e.g. a llama.cpp CUDA build. Runs at import of this
+    module, before anything imports onnxruntime.
+    """
+    global _dll_dirs_done
+    if os.name != "nt" or _dll_dirs_done:
+        return
+    _dll_dirs_done = True
+    import sysconfig
+
+    nvidia = os.path.join(sysconfig.get_paths()["purelib"], "nvidia")
+    dirs = [os.path.join(nvidia, "cu13", "bin", "x86_64"), os.path.join(nvidia, "cudnn", "bin")]
+    for pkg in ("cublas", "cuda_runtime", "cudnn"):
+        for sub in ("bin", os.path.join("bin", "x86_64")):
+            dirs.append(os.path.join(nvidia, pkg, sub))
+    dirs += [d for d in os.environ.get("CUDA_DLL_DIRS", "").split(os.pathsep) if d]
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            os.add_dll_directory(d)
+        except OSError:
+            pass
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    # onnxruntime asks the loader for a bare "cudnn64_9.dll", which the path changes above do not
+    # reach for that lookup. Loading it by full path first means the later request finds it loaded.
+    for d in dirs:
+        cand = os.path.join(d, "cudnn64_9.dll")
+        if os.path.isfile(cand):
+            try:
+                ctypes.WinDLL(cand)
+            except OSError:
+                pass
+            break
+
+
+_cuda_dll_dirs()  # before onnxruntime is imported anywhere
+
+
+def rerank_providers() -> list[str]:
+    """CUDA when onnxruntime can do it, CPU otherwise. RERANK_PROVIDER forces one."""
+    _cuda_dll_dirs()
+    import onnxruntime as ort
+
+    available = ort.get_available_providers()
+    want = (os.environ.get("RERANK_PROVIDER") or "").strip()
+    if want:
+        return [want if want in available else "CPUExecutionProvider"]
+    return ["CUDAExecutionProvider"] if "CUDAExecutionProvider" in available else ["CPUExecutionProvider"]
+
+
 class Reranker:
     """Hybrid sparse+dense fusion, then a cross-encoder on the fused shortlist."""
 
-    def __init__(self, dense: str = "BAAI/bge-small-en-v1.5", cross: str = "Xenova/ms-marco-MiniLM-L-6-v2"):
+    def __init__(self, dense: str = "BAAI/bge-small-en-v1.5", cross: str = "Xenova/ms-marco-MiniLM-L-6-v2",
+                 **session_opts):
         from fastembed import TextEmbedding
         from fastembed.rerank.cross_encoder import TextCrossEncoder
 
+        providers = rerank_providers()
+        self.provider = providers[0]
         threads = int(os.environ["RERANK_THREADS"]) if os.environ.get("RERANK_THREADS") else None
-        self.embed = TextEmbedding(dense, threads=threads)
-        self.cross = TextCrossEncoder(cross, threads=threads)
+        if threads is None and self.provider == "CPUExecutionProvider":
+            # A CPU fallback on every core is what makes the desktop unresponsive for minutes;
+            # a handful of threads is slower but leaves the machine usable.
+            threads = min(4, os.cpu_count() or 4)
+        # The CPU arena keeps a buffer for every input shape it has seen and never hands it back.
+        # Doc pages arrive in hundreds of lengths, so a long run grows without bound; RERANK_ARENA=1
+        # restores the old behaviour.
+        if os.environ.get("RERANK_ARENA", "0").lower() not in ("1", "true", "on", "yes"):
+            session_opts.setdefault("enable_cpu_mem_arena", False)
+        self.embed = TextEmbedding(dense, threads=threads, providers=providers, **session_opts)
+        self.cross = TextCrossEncoder(cross, threads=threads, providers=providers, **session_opts)
 
     def rank(self, question: str, passages: list[Passage], top: int = 6,
              prefilter: int = 80, shortlist: int = 24) -> tuple[list[Passage], dict]:
         t0 = time.time()
         if not passages:
-            return [], {"rerank_s": 0.0, "candidates": 0}
+            return [], {"rerank_s": 0.0, "candidates": 0, "provider": self.provider}
         q_toks = tokenize(question)
         corpus = [tokenize(p.title + " " + p.text) for p in passages]
         bm = BM25Okapi(corpus).get_scores(q_toks) if any(corpus) else np.zeros(len(passages))
@@ -132,7 +204,8 @@ class Reranker:
         for p, s in zip(cand, ce):
             p.score = float(s)
         cand.sort(key=lambda p: -p.score)
-        return cand[:top], {"rerank_s": time.time() - t0, "candidates": len(passages)}
+        return cand[:top], {"rerank_s": time.time() - t0, "candidates": len(passages),
+                            "provider": self.provider}
 
 
 def pack(passages: list[Passage], max_words: int = 520) -> str:

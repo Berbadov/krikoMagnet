@@ -62,6 +62,18 @@ class LlamaServerEngine(OllamaEngine):
 
     url = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8080")
 
+    def chat_template(self) -> str:
+        """The server reports the template its model was built with; no ollama, no GGUF reader."""
+        try:
+            with requests.get(f"{self.url}/props", timeout=30) as r:
+                r.raise_for_status()
+                tpl = r.json().get("chat_template")
+            if tpl:
+                return tpl
+        except Exception:
+            pass
+        return super().chat_template()
+
     def answer_text(self, chunks: list[str], tail: str, max_tokens: int = 400) -> dict:
         t0 = time.time()
         body = {"prompt": self.prefix + "".join(chunks) + tail, "n_predict": max_tokens, "temperature": 0,
