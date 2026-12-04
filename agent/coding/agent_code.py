@@ -65,7 +65,10 @@ class Prompter:
         env.globals["strftime_now"] = lambda f: datetime.date(2026, 12, 1).strftime(f)  # fixed: stable prefix
         env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: \
             json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
-        self.t = env.from_string(tpl)
+        # `{% generation %}` is transformers' marker for the span it scores, used for token masking; it
+        # emits nothing, and the blocks are not even paired. Stock jinja2 will not compile a template
+        # that carries it, which is why LFM3's would not load. llama.cpp ignores it too.
+        self.t = env.from_string(re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tpl))
 
     @staticmethod
     def _template(engine) -> str:
