@@ -29,7 +29,7 @@ pub const QUERY_TTL_S: f64 = 6.0 * 3600.0;
 pub const CONTENT_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
 
 /// Bump when routing changes what a query returns, so cached results from before are not served.
-const QUERY_CACHE_GEN: u32 = 2;
+const QUERY_CACHE_GEN: u32 = 3;
 
 fn query_key(k: usize, query: &str) -> String {
     sha16(&format!("registry|g{QUERY_CACHE_GEN}|{k}|{query}"))

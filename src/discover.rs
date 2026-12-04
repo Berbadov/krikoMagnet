@@ -1878,6 +1878,56 @@ fn answers_package_queries(site: &Site) -> bool {
     site.library.is_some() || site.topics.iter().any(|t| t == "code")
 }
 
+/// Page-level prior for a query that names a dotted API symbol.
+///
+/// Whichever adapter produced a page, the one generated for the symbol itself answers the question,
+/// and release notes / changelogs answer a different one ("what changed") even though they match
+/// the library name and the version number more strongly.
+fn docs_url_prior(url: &str, symbols: &[String]) -> f64 {
+    let fold = |s: &str| {
+        s.split('.')
+            .map(|part| part.trim_start_matches('_'))
+            .collect::<Vec<_>>()
+            .join(".")
+            .to_lowercase()
+    };
+    let path = url.split('#').next().unwrap_or("").to_lowercase();
+    let base = fold(
+        path.rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".html"),
+    );
+    let mut delta = 0.0;
+    if symbols
+        .iter()
+        .any(|s| base == fold(s) || base.ends_with(&format!(".{}", fold(s))))
+    {
+        delta += 0.30;
+    }
+    if ["release", "whatsnew", "changelog", "changes", "news"]
+        .iter()
+        .any(|t| path.contains(t))
+    {
+        delta -= 0.20;
+    } else if [
+        "gallery",
+        "auto_examples",
+        "examples",
+        "tutorial",
+        "user_guide",
+        "howto",
+        "explanation",
+    ]
+    .iter()
+    .any(|t| path.contains(t))
+    {
+        // narrative pages carry many words and one symbol each
+        delta -= 0.10;
+    }
+    delta
+}
+
 fn is_recall_only_site(site: &Site) -> bool {
     site.id == "cpsc"
         || site.id == "guvensizurun"
@@ -2137,6 +2187,8 @@ pub async fn discover(
     candidates = collapse_paginated(candidates);
     candidates = score_candidates(query, candidates, max_candidates);
 
+    let symbols = crate::docs::parse_query(query, &[]).dotted;
+
     // Apply language affinity, planner alignment, recall authority, and probabilistic source trust AFTER score_candidates
     for c in &mut candidates {
         if let Some(&sl) = site_langs.get(c.source.as_str())
@@ -2153,6 +2205,13 @@ pub async fn discover(
         let dom = base_domain(&c.url);
         if let Some(&p_trust) = trust.get(&dom) {
             c.score += 0.06 * (p_trust - 0.5);
+        }
+        // The prior applies to every query, not only to one that names a symbol: release notes and
+        // galleries crowd natural-language questions for the same reason.
+        c.score += docs_url_prior(&c.url, &symbols);
+        if c.method == "sphinx_index" {
+            // a hit ranked inside the library's own API index beats a page that mentions the words
+            c.score += 0.10;
         }
         c.score = (c.score * 10000.0).round() / 10000.0;
     }

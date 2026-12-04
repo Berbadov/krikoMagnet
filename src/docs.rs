@@ -194,6 +194,10 @@ pub struct DocsIndex {
     terms: HashMap<String, Vec<usize>>,
     titleterms: HashMap<String, Vec<usize>>,
     pub objects: Vec<Obj>,
+    /// Distinct indexed terms per page, the only length signal a Sphinx index carries: it stores
+    /// which pages a term appears on, not how often. Pages without it win every query by bulk.
+    doclen: Vec<u32>,
+    avg_len: f64,
 }
 
 fn doc_list(v: &Value) -> Vec<usize> {
@@ -296,6 +300,16 @@ impl DocsIndex {
                 }
             }
         }
+        let mut doclen = vec![0u32; docnames.len()];
+        for docs in terms.values().chain(titleterms.values()) {
+            for &d in docs {
+                if let Some(n) = doclen.get_mut(d) {
+                    *n += 1;
+                }
+            }
+        }
+        let counted = doclen.iter().filter(|n| **n > 0).count().max(1);
+        let avg_len = doclen.iter().map(|n| *n as f64).sum::<f64>() / counted as f64;
         Some(Self {
             root: root.to_string(),
             docnames,
@@ -303,6 +317,8 @@ impl DocsIndex {
             terms,
             titleterms,
             objects,
+            doclen,
+            avg_len: if avg_len > 0.0 { avg_len } else { 1.0 },
         })
     }
 
@@ -355,12 +371,16 @@ impl DocsIndex {
             let last = parts.last().copied().unwrap_or("");
             let words = name_words(o.full.rsplit('.').next().unwrap_or(""));
             let mut s = 0.0;
+            let folded = fold_name(&lower);
             for d in dotted {
+                let dn = fold_name(d);
                 if lower == *d {
-                    s += 30.0;
-                } else if lower.ends_with(&format!(".{d}"))
-                    || d.ends_with(&format!(".{last}")) && last.len() > 2
-                {
+                    s += 34.0; // the name exactly as asked
+                } else if folded == dn {
+                    s += 28.0; // the same name, modulo a private underscore
+                } else if folded.ends_with(&format!(".{dn}")) {
+                    s += 14.0;
+                } else if dn.ends_with(&format!(".{}", fold_name(last))) && last.len() > 2 {
                     s += 12.0;
                 }
             }
@@ -391,12 +411,40 @@ impl DocsIndex {
                 });
             }
         }
+        let wanted: Vec<String> = dotted.iter().map(|d| fold_name(d)).collect();
         for (&d, &s) in &doc_score {
+            let mut score = s * 0.5 * self.len_norm(d);
+            let docname = &self.docnames[d];
+            let base = fold_name(
+                docname
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".html"),
+            );
+            let own = !wanted.is_empty()
+                && wanted
+                    .iter()
+                    .any(|w| *w == base || base.ends_with(&format!(".{w}")));
+            if own {
+                // the page generated for the symbol itself, e.g. reference/generated/numpy.convolve
+                score += 20.0;
+            } else if is_changelog(docname) {
+                // Release notes name every symbol of the version, so they match a task description
+                // harder than the reference page that answers it, and answer "when did this
+                // change" instead of "how do I do this". They crowded the top of natural-language
+                // queries until they were demoted whether or not the query named a symbol.
+                score *= 0.2;
+            } else if is_story_page(docname) {
+                // Galleries, tutorials and user guides are written per story: many words, one
+                // symbol each. They beat the reference entry on term overlap and lose on answer.
+                score *= 0.6;
+            }
             hits.push(DocHit {
                 url: self.page_url(d, link),
                 title: self.title(d),
-                snippet: format!("{} ({})", self.title(d), self.docnames[d]),
-                score: s * 0.5,
+                snippet: format!("{} ({})", self.title(d), docname),
+                score,
             });
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -418,6 +466,18 @@ impl DocsIndex {
         out
     }
 
+    /// BM25 saturation with tf held at 1: a page twice as long scores half as much for the same
+    /// term overlap. Release notes and API hubs are huge and mention every symbol of the version,
+    /// so without this they answer every query a little and the right page not at all.
+    fn len_norm(&self, d: usize) -> f64 {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        let len = self.doclen.get(d).copied().unwrap_or(0) as f64;
+        let norm = 1.0 - B + B * (len / self.avg_len);
+        let out = (K1 + 1.0) / (1.0 + K1 * norm);
+        out.clamp(0.05, 3.0)
+    }
+
     fn title(&self, d: usize) -> String {
         self.titles
             .get(d)
@@ -429,6 +489,42 @@ impl DocsIndex {
         link.replace("{root}", &self.root)
             .replace("{docname}", &self.docnames[d])
     }
+}
+
+/// An API name with leading underscores folded away, component by component: Sphinx lists both
+/// `naive_greedy_modularity_communities` and its private `_naive_greedy_...` twin, and a query for
+/// the public one should not win on the private one because it happens to sort first.
+fn fold_name(name: &str) -> String {
+    name.split('.')
+        .map(|part| part.trim_start_matches('_'))
+        .collect::<Vec<_>>()
+        .join(".")
+        .to_lowercase()
+}
+
+/// Pages that answer "what changed" rather than "what is this API".
+fn is_changelog(docname: &str) -> bool {
+    let p = docname.to_lowercase();
+    ["release", "whatsnew", "changelog", "changes", "news"]
+        .iter()
+        .any(|t| p.contains(t))
+}
+
+/// Pages written as a narrative rather than as one symbol's reference entry.
+fn is_story_page(docname: &str) -> bool {
+    let p = docname.to_lowercase();
+    [
+        "gallery",
+        "auto_examples",
+        "examples",
+        "tutorial",
+        "user_guide",
+        "howto",
+        "explanation",
+        "guide",
+    ]
+    .iter()
+    .any(|t| p.contains(t))
 }
 
 /// Lower-cased words of an API name: `JSONHandler` -> [json, handler],
