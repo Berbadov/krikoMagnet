@@ -114,6 +114,15 @@ def extract_code(text: str, p: dict) -> str:
                if l.strip().startswith(("import ", "from ")) and l.strip() not in code]
     if missing:
         code = "\n".join(missing) + "\n" + code
+    # `import numpy as np` in the given code, `numpy.find_common_type` in the answer: a NameError that is a
+    # spelling mismatch rather than a wrong idea, and it cost two runs of the loop model. Import the plain
+    # module too when the answer writes its full name and nothing defines it.
+    for m in re.finditer(r"^import\s+([\w.]+)\s+as\s+\w+", p["starting_code"], re.M):
+        root = m.group(1)
+        bare = re.search(rf"(?<![\w.]){re.escape(root)}\.", code) and not re.search(
+            rf"^import\s+{re.escape(root)}\s*$", code, re.M)
+        if bare:
+            code = f"import {root}\n" + code
     return code
 
 

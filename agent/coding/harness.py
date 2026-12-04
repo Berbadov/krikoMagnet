@@ -15,6 +15,7 @@ back as a new turn (up to `repairs` times). The hidden test is never used.
 """
 from __future__ import annotations
 
+import ast
 import re
 import time
 
@@ -132,12 +133,13 @@ class Harness:
         self.max_turns, self.think_tokens, self.repairs = max_turns, think_tokens, repairs
         self.max_searches, self.max_fetches, self.max_finds = max_searches, max_fetches, max_finds
 
-    def _gen(self, messages: list[dict], tools: list | None = None) -> dict:
+    def _gen(self, messages: list[dict], tools: list | None = None, think: bool = True,
+             max_tokens: int | None = None) -> dict:
         prompt = self.t.render(messages=messages, tools=TOOLS if tools is None else tools,
-                               add_generation_prompt=True, enable_thinking=True, bos_token="", eos_token="")
+                               add_generation_prompt=True, enable_thinking=think, bos_token="", eos_token="")
         self.engine.set_prefix("")
-        r = self.engine.answer_text([], prompt, max_tokens=self.think_tokens)
-        if "</think>" not in r["text"]:  # thinking hit the budget: close it and answer from it
+        r = self.engine.answer_text([], prompt, max_tokens=max_tokens or self.think_tokens)
+        if think and "</think>" not in r["text"]:  # thinking hit the budget: close it and answer from it
             head = r["text"].rstrip() + "\n</think>\n"
             r2 = self.engine.answer_text([], prompt + head, max_tokens=1024)
             r = {**r2, "text": head + r2["text"], "completion_tokens": r["completion_tokens"] + r2["completion_tokens"],
@@ -408,20 +410,34 @@ class Harness:
         if not code:
             # The loop can run out of turns on a tool call, and then the run has produced nothing at all.
             # A model whose instinct is to write first never notices; one that reads before it writes
-            # spends every turn gathering and ends with an empty answer. Ask once, with the pages in hand.
-            msgs.append({"role": "user", "content": "Stop researching: everything you found is above. Reply now with "
-                         "the complete code for the task in one ```python block and nothing else."})
-            # with no tools on offer it cannot answer by searching, which is what it did when given a
-            # choice: the forced turn came back as another tool call, and the code block was never written
-            r = self._gen(msgs, tools=[])
-            toks += r["completion_tokens"]
-            llm_s += r["wall_s"]
-            turns += 1
-            transcript.append({"turn": turns, "raw": r["text"], "tokens": r["completion_tokens"],
-                               "prefill_tokens": r.get("prefill_tokens"), "context_tokens": r.get("context_tokens"),
-                               "forced": r.get("forced", False), "wall_s": round(r["wall_s"], 1),
-                               "final_ask": True})
-            code = extract_code(r["text"], p)
+            # spends every turn gathering and ends with an empty answer. Ask, with the pages in hand.
+            #
+            # Twice, because this model thinks *inside* the code fence: with tools and thinking both
+            # closed it still wrote twenty comment lines of deliberation ("Let's search…", "Given the
+            # time, I'll produce the code as:") and ran out of budget before the body existed. Saying
+            # "no commentary" and retrying on a parse error is what gets an answer out of it.
+            ask = ("Stop researching: everything you found is above. Reply with the complete code for the task in "
+                   "one ```python block. No commentary, no explanatory comments, no notes: runnable code only.")
+            for attempt in range(2):
+                msgs.append({"role": "user", "content": ask})
+                # with no tools on offer it cannot answer by searching, which is what it did when given a
+                # choice: the forced turn came back as another tool call, and the code block was never written.
+                r = self._gen(msgs, tools=[], think=False, max_tokens=self.think_tokens + 1024)
+                toks += r["completion_tokens"]
+                llm_s += r["wall_s"]
+                turns += 1
+                transcript.append({"turn": turns, "raw": r["text"], "tokens": r["completion_tokens"],
+                                   "prefill_tokens": r.get("prefill_tokens"),
+                                   "context_tokens": r.get("context_tokens"), "forced": r.get("forced", False),
+                                   "wall_s": round(r["wall_s"], 1), "final_ask": True})
+                code = extract_code(r["text"], p)
+                try:
+                    ast.parse(code)
+                    break
+                except SyntaxError as e:
+                    ask = (f"That does not parse: {e}. Reply again with only the code, in one ```python block, "
+                           "with no comments and no explanation.")
+                    msgs.append({"role": "assistant", "content": r["text"].rsplit("</think>", 1)[-1].strip()})
             if not code:
                 log.append({"no_answer": True})
         return {"code": code, "turns": turns, "tools": log, "transcript": transcript, "searches": sum(x.get("tool") == "search_docs" for x in log),
