@@ -17,7 +17,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from coding.agent_code import Coder, check_all, task_text  # noqa: E402
+from coding.agent_code import CheckUnavailable, Coder, check_all, task_text  # noqa: E402
 from coding.harness import Harness  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "gitchameleon.jsonl")
@@ -52,16 +52,22 @@ def main() -> None:
     for pid in ids:
         p = problems[pid]
         t0 = time.time()
+        checked = True
         try:
             out = harness.solve(p, task_text(p).replace(" and nothing else", ""))
-            issues = check_all(p, out["code"])
         except Exception as e:  # a crashed run is a diagnosis too
-            out, issues = {"code": "", "turns": 0, "tools": [], "transcript": [], "completion_tokens": 0,
-                           "llm_s": 0.0, "searches": 0}, [f"harness crashed: {e!r}"]
+            out, checked = {"code": "", "turns": 0, "tools": [], "transcript": [], "completion_tokens": 0,
+                            "llm_s": 0.0, "searches": 0}, False
+            issues = [f"harness crashed: {e!r}"]
+        else:
+            try:
+                issues = check_all(p, out["code"])
+            except CheckUnavailable as e:
+                issues, checked = [f"not checked: {e}"], False
         rec = {
             "id": pid, "library": p["library"], "version": p["version"], "type_of_change": p["type_of_change"],
             "problem": p["problem"], "starting_code": p["starting_code"], "docs": p.get("docs"),
-            "wall_s": round(time.time() - t0, 1), "issues": issues, **out,
+            "wall_s": round(time.time() - t0, 1), "issues": issues, "checked": checked, **out,
         }
         path = os.path.join(OUT, f"{args.tag}-{pid}.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -70,12 +76,12 @@ def main() -> None:
         tools_used = [t.get("tool") for t in out.get("tools", []) if t.get("tool")]
         print(f"[{pid}] {p['library']}=={p['version']}: turns={out['turns']} tools={tools_used} "
               f"tokens={out['completion_tokens']} ctx={ctx} wall={rec['wall_s']}s "
-              f"issues={len(issues)} -> {path}", flush=True)
+              f"checked={checked} issues={len(issues)} -> {path}", flush=True)
         summary.append(rec)
 
     with open(os.path.join(OUT, f"{args.tag}-summary.json"), "w", encoding="utf-8") as f:
         json.dump([{k: r[k] for k in ("id", "library", "version", "type_of_change", "turns", "searches",
-                                     "completion_tokens", "wall_s", "issues")} for r in summary], f, indent=1)
+                                     "completion_tokens", "wall_s", "checked", "issues")} for r in summary], f, indent=1)
     print(f"\nwrote {len(summary)} runs to {OUT}")
 
 

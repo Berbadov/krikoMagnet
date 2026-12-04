@@ -20,7 +20,7 @@ import time
 
 import magnet_client as magnet
 
-from coding.agent_code import best_passages, check_all, extract_code
+from coding.agent_code import CheckUnavailable, best_passages, check_all, extract_code, find_api
 
 TOOLS = [
     {"type": "function", "function": {
@@ -37,6 +37,13 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "http(s) URL, e.g. from a search_docs result"}},
                        "required": ["url"]}}},
     {"type": "function", "function": {
+        "name": "find_api",
+        "description": "List names that exist in the installed library version and match a short description, with "
+                       "the first line of each one's documentation. Use it when search_docs returns nothing but "
+                       "the behaviour you need must already exist in the library.",
+        "parameters": {"type": "object", "properties": {"description": {"type": "string", "description": "short description, e.g. 'show usage information of an object'"}},
+                       "required": ["description"]}}},
+    {"type": "function", "function": {
         "name": "check_code",
         "description": "Check Python code against the installed library version: syntax, imports, attribute "
                        "names, keyword arguments and a static type check. It does not run any tests.",
@@ -50,11 +57,12 @@ SYSTEM = ("You write Python code that must run with one specific version of a li
           "memory disagree, follow the documentation. check_code inspects the version that is actually "
           "installed, so when it disagrees with the documentation (which may describe a newer version), "
           "check_code is right. If something does not exist in this version, do not keep searching for it: "
-          "implement that behaviour yourself with what the version does have. If a passage is cut off, fetch_page "
+          "implement that behaviour yourself with what the version does have. Some documented-in-spirit APIs have "
+          "no documentation page at all; when search_docs finds nothing but the behaviour must exist, find_api "
+          "lists the names that actually exist in the installed version. If a passage is cut off, fetch_page "
           "reads the whole page. Check your code with check_code before you answer. The "
           "final answer is the complete code (including the given imports and signature) in a single ```python "
           "block.")
-
 def _ver(s: str) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", s)[:3])
 
@@ -119,10 +127,10 @@ _PARAM = re.compile(r"<parameter=(\w+)>\n?(.*?)\n?</parameter>", re.S)
 
 class Harness:
     def __init__(self, engine, template, max_turns: int = 10, think_tokens: int = 3072, repairs: int = 2,
-                 max_searches: int = 4, max_fetches: int = 3):
+                 max_searches: int = 4, max_fetches: int = 3, max_finds: int = 2):
         self.engine, self.t = engine, template
         self.max_turns, self.think_tokens, self.repairs = max_turns, think_tokens, repairs
-        self.max_searches, self.max_fetches = max_searches, max_fetches
+        self.max_searches, self.max_fetches, self.max_finds = max_searches, max_fetches, max_finds
 
     def _gen(self, messages: list[dict]) -> dict:
         prompt = self.t.render(messages=messages, tools=TOOLS, add_generation_prompt=True, enable_thinking=True,
@@ -151,10 +159,18 @@ class Harness:
         return "\n\n".join(out) + (("\n\n" + "\n".join(notes)) if notes else "")
 
     def check(self, p: dict, code: str) -> str:
-        issues = check_all(p, code)
         pin = f"{p['library']}=={p['version']}"
+        try:
+            issues = check_all(p, code)
+        except CheckUnavailable as e:
+            # Silence here is the worst possible answer: it reads as approval, and every run so far
+            # was told "no problems found" by a checker that had never executed.
+            return (f"The automatic check could not run ({e}). This is NOT a pass: nothing was verified. "
+                    "Check the code against the documentation yourself, and do not claim it is correct.")
         if not issues:
-            return f"No problems found against the installed {pin} (this does not run tests)."
+            return (f"Syntax, imports, attribute names, keyword arguments and types are consistent with the installed "
+                    f"{pin}. This does not mean the code is correct: no behaviour was run, so an answer that works "
+                    "but does the wrong thing still passes this check. Re-read the task before you answer.")
         return f"Problems found against the installed {pin}:\n- " + "\n- ".join(issues)
 
     def seed_lookup(self, p: dict) -> str:
@@ -197,6 +213,18 @@ class Harness:
         ps = picked[0]
         return f"[{ps.title}] ({ps.url})\n{ps.text[:1200]}"
 
+    def seed_names(self, p: dict) -> list[str]:
+        """Names in the installed version that match the task, for what the docs do not document.
+
+        NLTK documents no page for `nltk.usage`, which is why no ranking ever returned it and the old
+        harness called the problem unanswerable. The function is in the installed version all the same.
+        """
+        try:
+            hits = find_api(p, p["problem"])
+        except CheckUnavailable:
+            return []
+        return [f"{name} — {doc}" if doc else name for _, name, doc in hits[:3]]
+
     def solve(self, p: dict, task: str) -> dict:
         pin = f"{p['library']}=={p['version']}"
         seeded = self.seed_lookup(p)
@@ -208,7 +236,7 @@ class Harness:
         log: list[dict] = []
         transcript: list[dict] = []  # every turn's full output, thinking included, and what came back
         code, nudged, repairs, toks, llm_s, last_call = "", False, 0, 0, 0.0, ("", "")
-        nocode_asked, repeats, searches, fetches = False, 0, 0, 0
+        nocode_asked, repeats, searches, fetches, finds = False, 0, 0, 0, 0
         n_msgs = len(msgs)
         for turn in range(self.max_turns):
             if transcript:
@@ -270,12 +298,35 @@ class Harness:
                     else:
                         result = f"Could not read {url}: {page.get('error') or 'fetch failed'}"
                     log.append({"tool": name, "url": url, "ok": bool(page.get("ok")), "s": time.time() - t0})
+                elif name == "find_api":
+                    finds += 1
+                    if finds > self.max_finds:
+                        log.append({"tool": name, "capped": True, "description": args.get("description", "")})
+                        msgs.append({"role": "assistant", "content": visible[:call.start()].strip()})
+                        msgs.append({"role": "tool", "content": "You have listed enough names. Write the code for "
+                                     "the task now, in one ```python block."})
+                        continue
+                    t0 = time.time()
+                    try:
+                        hits = find_api(p, args.get("description", ""))
+                    except CheckUnavailable as e:
+                        result = f"Could not search the installed {pin}: {e}"
+                        hits = []
+                    else:
+                        if hits:
+                            result = ("Names in the installed " + pin + " that match:" + chr(10)
+                                      + chr(10).join(f"- {n}  {d}".rstrip() for _, n, d in hits))
+                        else:
+                            result = (f"No name in the installed {pin} matches that. The behaviour is "
+                                      "not in this version: implement it yourself with what the version has.")
+                    log.append({"tool": name, "description": args.get("description", ""), "hits": len(hits),
+                                "s": time.time() - t0})
                 elif name == "check_code":
                     code = extract_code(args.get("code", ""), p) or code
                     result = self.check(p, args.get("code", ""))
                     log.append({"tool": name, "ok": result.startswith("No problems"), "result": result[:300]})
                 else:
-                    result = f"Unknown function `{name}`. Available: search_docs, fetch_page, check_code."
+                    result = f"Unknown function `{name}`. Available: search_docs, fetch_page, find_api, check_code."
                     log.append({"tool": name})
                 msgs.append({"role": "assistant", "content": visible[:call.start()].strip(),
                              "tool_calls": [{"function": {"name": name, "arguments": args}}]})
@@ -293,7 +344,17 @@ class Harness:
             if not any(x.get("tool") == "search_docs" for x in log) and not nudged:
                 nudged = True
                 docs = self.seed_lookup(p)
-                log.append({"nudge": "lookup", "found": bool(docs)})
+                names = self.seed_names(p)
+                log.append({"nudge": "lookup", "found": bool(docs), "names": len(names)})
+                if names:
+                    # The model answered three times in a row without ever calling find_api, so a tool
+                    # it has not used is a tool it will not use: the harness asks on its behalf.
+                    listed = "\n- ".join(names)
+                    msgs.append({"role": "user", "content": "Nothing you wrote uses the " + pin + " API the task "
+                                 "is about. These names exist in the installed " + pin + " and match the task:\n- "
+                                 + listed + "\n\nIf one of them does what the task asks, use it and look it up "
+                                 "in the docs. Otherwise implement the behaviour yourself."})
+                    continue
                 if docs:
                     # Asking it to look is not enough: a model that believes the task needs no
                     # library API argues with the instruction and repeats its last tool call.
@@ -305,7 +366,12 @@ class Harness:
                                  "APIs you used with search_docs and make sure they exist and behave this way "
                                  f"in {pin}."})
                 continue
-            issues = check_all(p, code)
+            try:
+                issues = check_all(p, code)
+            except CheckUnavailable as e:
+                # nothing to repair towards, and asking again cannot help; say so and stop
+                log.append({"unverified": str(e)})
+                issues = []
             if issues and repairs < self.repairs:
                 repairs += 1
                 log.append({"auto_check": issues})

@@ -104,6 +104,13 @@ def extract_code(text: str, p: dict) -> str:
     if sig and sig not in code:
         body = "\n".join(("    " + l if l.strip() and not l.startswith((" ", "\t")) else l) for l in code.splitlines())
         code = p["starting_code"].rstrip("\n") + "\n" + body
+    # ...and the imports the given code came with: a model that writes its own `def` drops them, and
+    # then the code is a NameError waiting to happen (one recorded answer used `sympy.Matrix` in its
+    # annotation without importing sympy at all)
+    missing = [l.strip() for l in p["starting_code"].splitlines()
+               if l.strip().startswith(("import ", "from ")) and l.strip() not in code]
+    if missing:
+        code = "\n".join(missing) + "\n" + code
     return code
 
 
@@ -394,10 +401,29 @@ print(json.dumps(issues[:6]))
 '''
 
 
+class CheckUnavailable(RuntimeError):
+    """A check could not be run at all: no environment for the pin, or the checker itself failed.
+
+    This is raised rather than returning an empty list, because an empty list means "checked and
+    clean" and the two must never be confused. Every recorded run so far hit this path: the
+    per-problem venvs were missing on this machine, `api_check` and `type_check` swallowed
+    FileNotFoundError and returned `[]`, and the agent was told "No problems found against the
+    installed <lib>==<ver>" 34 times without anything being checked once.
+    """
+
+
+def _venv(p: dict) -> str:
+    py = gc.venv_python(gc.env_dir(p))
+    if not os.path.exists(py):
+        raise CheckUnavailable(f"there is no environment for {p['library']}=={p['version']} on this machine "
+                               f"({gc.env_dir(p)}); build it with `python -m coding.gitchameleon build-envs`")
+    return py
+
+
 def api_check(p: dict, code: str) -> list[str]:
     import tempfile
 
-    py = gc.venv_python(gc.env_dir(p))
+    py = _venv(p)
     with tempfile.TemporaryDirectory() as d:
         src, chk = os.path.join(d, "cand.py"), os.path.join(d, "check.py")
         open(src, "w", encoding="utf-8").write(code)
@@ -405,30 +431,126 @@ def api_check(p: dict, code: str) -> list[str]:
         try:
             r = subprocess.run([py, chk, src], capture_output=True, text=True, timeout=60, cwd=d,
                                env=gc.sandbox_env(d))
-            return json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else []
-        except Exception:
-            return []
+        except Exception as e:
+            raise CheckUnavailable(f"the API check could not run: {e!r}") from e
+        tail = r.stdout.strip().splitlines()
+        if not tail:
+            raise CheckUnavailable(f"the API check produced no verdict: {(r.stderr or r.stdout).strip()[-200:]}")
+        try:
+            return json.loads(tail[-1])
+        except ValueError as e:
+            raise CheckUnavailable(f"the API check produced no verdict: {tail[-1][:200]}") from e
 
 
 MYPY_CODES = {"call-arg", "attr-defined", "name-defined", "arg-type", "call-overload"}
 
+# Finds a name in the *installed* library, for the things the docs do not document. NLTK publishes
+# no page for `nltk.usage`, so no ranking recovers it, yet it is one `dir()` away in 3.6.3 —
+# the version on this machine is evidence about itself that the documentation is not.
+FINDER = r'''
+import importlib, inspect, json, pkgutil, re, sys
+root, query = sys.argv[1], sys.argv[2]
+# A task statement is mostly words that name no API: "write a function that displays usage information
+# of an object" scores a dozen encoders that merely mention "function". Only the distinctive words count.
+STOP = set("""the and for with you your that this from into not are was has have can one all its but use
+using write function functions should return returns given complete code python library method class
+object objects information value values input output inputs outputs result results task make take takes
+them their these those will would which what when where also just more most such same other another""".split())
+words = {w for w in re.findall(r"[a-z_]{3,}", query.lower()) if w not in STOP}
+if not words:
+    print("[]")
+    raise SystemExit
+def first_line(doc):
+    for line in (doc or "").strip().splitlines():
+        line = " ".join(line.split())
+        if line:
+            return line[:160]
+    return ""
+def scan(obj, depth, seen, out):
+    for name in dir(obj):
+        if name.startswith("_"):
+            continue
+        try:
+            sub = getattr(obj, name)
+        except Exception:
+            continue
+        if inspect.ismodule(sub):
+            if depth < 2 and getattr(sub, "__name__", "").startswith(root + "."):
+                scan(sub, depth + 1, seen, out)
+            continue
+        if not callable(sub):
+            continue
+        key = f"{getattr(sub, '__module__', root)}.{name}"
+        if key in seen:
+            continue
+        seen.add(key)
+        doc = inspect.getdoc(sub) or ""
+        low = name.lower()
+        named = any(w in low for w in words)
+        # a name that is the thing asked for beats a docstring that merely mentions it
+        score = min(0.8, len(words & set(re.findall(r"[a-z_]{3,}", doc.lower()))) / len(words))
+        if named:
+            score += 1.2 + (0.3 if any(low.endswith(w) or w.endswith(low) for w in words) else 0.0)
+        score -= 0.02 * key.count(".")
+        if score > 0.2:
+            out.append((round(score, 3), key, first_line(doc)))
+mod = importlib.import_module(root)
+found, seen = [], set()
+scan(mod, 0, seen, found)
+if len(found) < 3 and hasattr(mod, "__path__"):
+    # `import scipy` does not import scipy.stats, and every interesting name lives one level down
+    for info in list(pkgutil.iter_modules(mod.__path__))[:30]:
+        try:
+            scan(importlib.import_module(root + "." + info.name), 1, seen, found)
+        except Exception:
+            continue
+def usable(key):
+    """The dotted path if `a.b.c` resolves from the root module, else an import statement.
+
+    `nltk.util.usage` is a true name but not reachable as an attribute in 3.6.3: `nltk.util` resolves
+    to `nltk.stem.util`, so the obvious call raises AttributeError. The finder must not hand back a
+    path the model cannot actually write.
+    """
+    cur = mod
+    for part in key.split(".")[1:]:
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return "from " + ".".join(key.split(".")[:-1]) + " import " + key.split(".")[-1]
+    return key
+found.sort(reverse=True)
+print(json.dumps([(sc, usable(k), d) for sc, k, d in found[:8]]))
+'''
+
+
+def find_api(p: dict, query: str) -> list[dict]:
+    """Public names in the installed library that match a description, with the first doc line."""
+    py = _venv(p)
+    root = IMPORT_NAME.get(p["library"], p["library"])
+    try:
+        r = subprocess.run([py, "-c", FINDER, root, query], capture_output=True, text=True, timeout=90)
+        return json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else []
+    except Exception as e:
+        raise CheckUnavailable(f"could not search the installed {p['library']} for names: {e!r}") from e
+
 
 def type_check(p: dict, code: str) -> list[str]:
-    """mypy against the problem's own venv, so it sees the installed library's types and stubs."""
     import tempfile
 
     env = gc.env_dir(p)
+    py = _venv(p)
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "cand.py")
         open(src, "w", encoding="utf-8").write(code)
         try:
-            r = subprocess.run([sys.executable, "-m", "mypy", "--python-executable", gc.venv_python(env),
+            r = subprocess.run([sys.executable, "-m", "mypy", "--python-executable", py,
                                 "--ignore-missing-imports", "--follow-imports=silent", "--show-error-codes",
                                 "--check-untyped-defs", "--no-error-summary", "--hide-error-context",
                                 "--cache-dir", os.path.join(gc.ENV_ROOT, ".mypy_cache", os.path.basename(env)), src],
                                capture_output=True, text=True, timeout=120)
-        except Exception:
-            return []
+        except Exception as e:
+            raise CheckUnavailable(f"the type check could not run: {e!r}") from e
+    if "No module named mypy" in (r.stderr or ""):
+        raise CheckUnavailable("the type check could not run: mypy is not installed for this interpreter")
     out = []
     for line in r.stdout.splitlines():
         m = re.match(r".*?:(\d+): error: (.*)  \[([\w-]+)\]$", line)
@@ -438,16 +560,34 @@ def type_check(p: dict, code: str) -> list[str]:
 
 
 def check_all(p: dict, code: str) -> list[str]:
-    """Syntax, then the API check and the type check against the installed version. Never the hidden test."""
+    """Syntax, then the API check and the type check against the installed version. Never the hidden test.
+
+    Raises `CheckUnavailable` when a check cannot be run: an empty list means the code was checked
+    and nothing was found, and callers must not be able to mistake one for the other.
+    """
     try:
         ast.parse(code)
     except SyntaxError as e:
         return [f"SyntaxError: {e}"]
     issues = api_check(p, code)
-    return issues + [t for t in type_check(p, code) if not any(t.split(": ", 1)[-1] in i for i in issues)]
+    try:
+        return issues + [t for t in type_check(p, code) if not any(t.split(": ", 1)[-1] in i for i in issues)]
+    except CheckUnavailable:
+        # The API check is the one that knows the installed version's names and signatures, and it
+        # ran; the type check only adds to it. Losing its findings because the second opinion is
+        # missing would repeat the original mistake in the other direction.
+        return issues
 
 
 # --------------------------------------------------------------- strategies
+def api_check_or_note(p: dict, code: str) -> list[str]:
+    """`api_check` for the one-shot strategies, where an unavailable checker is a finding, not a pass."""
+    try:
+        return api_check(p, code)
+    except CheckUnavailable as e:
+        return [f"not checked: {e}"]
+
+
 class Coder:
     def __init__(self, model: str = "granite4.2-3b" + THINK):
         self.model = model
@@ -524,7 +664,7 @@ class Coder:
         code = extract_code(r["text"], p)
         llm_s = r["wall_s"]
         if strategy in ("agent", "repair"):
-            issues = api_check(p, code)
+            issues = api_check_or_note(p, code)
             rec["issues"] = issues
             if issues:
                 pin = f"{p['library']}=={p['version']}"
@@ -549,7 +689,7 @@ class Coder:
                 llm_s += r2["wall_s"]
                 rec["llm_calls"] = 2
                 rec["repaired"] = True
-                rec["issues_after"] = api_check(p, code)
+                rec["issues_after"] = api_check_or_note(p, code)
         if strategy == "verify":
             code, llm_s = self._verify(p, code, rec, llm_s)
         ok, err = gc.run(p, code)
@@ -560,7 +700,7 @@ class Coder:
         """Look up every library API the draft uses in version-pinned docs, then revise against them."""
         pin = f"{p['library']}=={p['version']}"
         names = api_names(code, p["library"])
-        issues = api_check(p, code)
+        issues = api_check_or_note(p, code)
         t1 = time.time()
         docs = symbol_docs(p, names) if names else []
         rec.update(issues=issues, verify_names=names, n_chunks=len(docs), retrieval_s=time.time() - t1)
@@ -576,7 +716,7 @@ class Coder:
                "the complete code in a single ```python block.")
         r2 = self._gen(p, docs, "text", extra=ask)
         new = extract_code(r2["text"], p)
-        after = api_check(p, new)
+        after = api_check_or_note(p, new)
         rec.update(llm_calls=2, revised=new != code, issues_after=after, verify_raw=r2["text"])
         # never trade a clean draft for one the checker objects to
         if after and len(after) > len(issues):
