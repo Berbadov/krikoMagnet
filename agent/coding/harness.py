@@ -132,9 +132,9 @@ class Harness:
         self.max_turns, self.think_tokens, self.repairs = max_turns, think_tokens, repairs
         self.max_searches, self.max_fetches, self.max_finds = max_searches, max_fetches, max_finds
 
-    def _gen(self, messages: list[dict]) -> dict:
-        prompt = self.t.render(messages=messages, tools=TOOLS, add_generation_prompt=True, enable_thinking=True,
-                               bos_token="", eos_token="")
+    def _gen(self, messages: list[dict], tools: list | None = None) -> dict:
+        prompt = self.t.render(messages=messages, tools=TOOLS if tools is None else tools,
+                               add_generation_prompt=True, enable_thinking=True, bos_token="", eos_token="")
         self.engine.set_prefix("")
         r = self.engine.answer_text([], prompt, max_tokens=self.think_tokens)
         if "</think>" not in r["text"]:  # thinking hit the budget: close it and answer from it
@@ -156,7 +156,18 @@ class Harness:
             label = f" (latest docs, not {pin}: they may describe newer features)" if unpinned else ""
             out.append(f"[{x.title}] ({x.url}){label}\n{x.text}")
         notes = version_notes(results, query, p)
-        return "\n\n".join(out) + (("\n\n" + "\n".join(notes)) if notes else "")
+        body = "\n\n".join(out) + (("\n\n" + "\n".join(notes)) if notes else "")
+        dotted = [x for x in re.findall(r"[A-Za-z_][\w.]*", query) if "." in x]
+        if dotted:
+            want = dotted[-1].rsplit(".", 1)[-1]
+            if len(want) >= 4 and not any(want in x.text for x in ps):
+                # NLTK documents no page for `nltk.util.usage`, so every query naming it came back with the
+                # module page and passages about other functions, and the model kept asking. The pages cannot
+                # answer; say so once, and point at the thing that can.
+                body += (f"\n\nNone of these pages contains `{want}`, so the {pin} documentation may not cover it. "
+                         "Do not search for it again: use find_api to see whether it exists in the installed "
+                         "version, and if it does, use it exactly as find_api spells it.")
+        return body
 
     def check(self, p: dict, code: str) -> str:
         pin = f"{p['library']}=={p['version']}"
@@ -393,5 +404,25 @@ class Harness:
             break
         if transcript:
             transcript[-1]["then"] = msgs[n_msgs + 1:]
-        return {"code": code, "turns": turn + 1, "tools": log, "transcript": transcript, "searches": sum(x.get("tool") == "search_docs" for x in log),
+        turns = turn + 1
+        if not code:
+            # The loop can run out of turns on a tool call, and then the run has produced nothing at all.
+            # A model whose instinct is to write first never notices; one that reads before it writes
+            # spends every turn gathering and ends with an empty answer. Ask once, with the pages in hand.
+            msgs.append({"role": "user", "content": "Stop researching: everything you found is above. Reply now with "
+                         "the complete code for the task in one ```python block and nothing else."})
+            # with no tools on offer it cannot answer by searching, which is what it did when given a
+            # choice: the forced turn came back as another tool call, and the code block was never written
+            r = self._gen(msgs, tools=[])
+            toks += r["completion_tokens"]
+            llm_s += r["wall_s"]
+            turns += 1
+            transcript.append({"turn": turns, "raw": r["text"], "tokens": r["completion_tokens"],
+                               "prefill_tokens": r.get("prefill_tokens"), "context_tokens": r.get("context_tokens"),
+                               "forced": r.get("forced", False), "wall_s": round(r["wall_s"], 1),
+                               "final_ask": True})
+            code = extract_code(r["text"], p)
+            if not code:
+                log.append({"no_answer": True})
+        return {"code": code, "turns": turns, "tools": log, "transcript": transcript, "searches": sum(x.get("tool") == "search_docs" for x in log),
                 "completion_tokens": toks, "llm_s": llm_s, "final_text": msgs[-1].get("content", "")[-2000:]}
