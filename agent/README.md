@@ -91,6 +91,44 @@ On a seeded random dev set of 10 (`#64 71 123 151 215 228 242 256 263 281`):
 
 These numbers are small. The full 96-problem run of the new pipeline has not been done yet.
 
+### Magnet-first harness (`harness` strategy, `coding/harness.py`)
+
+The model reasons; Magnet supplies the facts. It is a multi-turn loop with native Granite tool
+calls and thinking on in every turn:
+* `search_docs(query)` is a version-pinned Magnet lookup, ranked by the symbol asked about.
+  Results from unpinned (`latest`) docs are labelled, and "added in version X" notes are
+  compared with the pinned version.
+* `check_code(code)` runs syntax checks, the API checker (missing names, submodule hints,
+  wrong keywords, deprecations) and mypy, all against the installed version.
+
+The model is told to look up every API, to trust docs over memory and the checker over docs,
+and to implement missing features itself. An answer given before any lookup is sent back
+once. Every answer is checked, and findings come back as a new turn. Full per-turn
+transcripts are saved.
+
+On a seeded random 10 plus 3 hard problems (none of the 3 solved in 7–13 earlier attempts),
+llama.cpp on an RTX 3060 Laptop, thinking on in every row:
+
+| | random 10 | hard 3 | total |
+|---|---|---|---|
+| no docs | 6/10 | 0/3 | 6/13 |
+| Magnet docs in the prompt | 5/10 | 1/3 | 6/13 |
+| harness, first version | 5/10 | 1/3 | 6/13 |
+| **harness, after the fixes below** | **8/10** | **2/3** | **10/13** |
+
+The traces drove the fixes:
+* Magnet sent package-pinned queries to unrelated indexed sites: rtings TV pages for
+  `scikit-learn==1.1 SimpleImputer`, iFixit for a pandas query. These queries now stay on
+  docs and code sites (`src/discover.rs`).
+* `sympy.ntheory.generate.primepi` is deprecated in 1.13, and the test fails on the
+  warning. The checker now reads deprecation notices from the installed docstrings, with
+  0 false alarms over 214 saved drafts.
+
+The 3 remaining failures (librosa chirp and pYIN, Pillow soft light) ask for features the
+pinned version does not have yet. The model now implements them itself, but the hidden
+tests compare against the library's exact output. Showing it the newer version's source
+(which the docs link to) is the next step.
+
 `extract_code` also no longer re-attaches the starting code when the model rewrites a
 partial last line (66/100 problems end mid-statement); the function's `def` line is the anchor.
 
