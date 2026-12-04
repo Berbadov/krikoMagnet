@@ -53,7 +53,10 @@ fn build_id() -> &'static str {
 }
 
 fn query_key(k: usize, query: &str) -> String {
-    sha16(&format!("registry|g{QUERY_CACHE_GEN}|{}|{k}|{query}", build_id()))
+    sha16(&format!(
+        "registry|g{QUERY_CACHE_GEN}|{}|{k}|{query}",
+        build_id()
+    ))
 }
 
 pub struct PipelineCache {
