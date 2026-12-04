@@ -100,6 +100,20 @@ GPU / Windows run, from `agent/`: `LLM_BACKEND=ollama` (or `llamaserver` against
 `python -m coding.bench_code --conditions granite4.2-3b-think:closed,granite4.2-3b-think:repair`
 (add `--ids 64,71,...` for a subset). `granite4.2-3b` without `-think` is thinking off.
 
+**How the coder reaches Magnet (MCP).** The agent talks to `magnet mcp` over stdio through
+`coding/mcp_client.py`, not to a separate HTTP server: the process that owns the registry,
+the index and the fetch cache answers the tools directly, and the same surface works for any
+MCP client. One server per process, requests matched by JSON-RPC id, so the benchmark's
+parallel retrieval calls share it. `magnet_search` gained `include_text` for this: a coder
+needs the page text, not a 280-character snippet. `MAGNET_TRANSPORT=http` switches back to
+POST /search for comparison with the earlier runs. The harness exposes three tools —
+`search_docs` (version-pinned docs), `fetch_page` (one page in full, when a passage is cut
+off) and `check_code` (the installed version's API + mypy).
+
+`cd agent && python coding/smoke_mcp.py` checks the whole path without a model: handshake,
+tool list, pinned docs with text, a page fetch, and a scripted model driving the tool loop
+through `search_docs` and `fetch_page`.
+
 **Magnet changes for coding** (in `src/docs.rs`, `registry.yaml`):
 * A new `sphinx_index` adapter. It reads each library's static Sphinx `searchindex.js` for the
   *exact pinned version* (`scipy==1.9.2 …` → docs.scipy.org/doc/scipy-1.9.2/). It ranks

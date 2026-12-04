@@ -3,7 +3,11 @@
 A multi-turn loop with native Granite tool calls (thinking on in every turn):
 
   search_docs(query)  version-pinned Magnet docs, ranked by the symbol asked about
+  fetch_page(url)     one documentation page in full, when a passage is cut off
   check_code(code)    syntax + API check + mypy, all against the installed version
+
+Magnet is reached over MCP (`magnet mcp`): the agent and Magnet talk the same tool protocol any
+other MCP client uses, instead of a bespoke HTTP call.
 
 The model is told not to trust its memory of the library. The harness enforces it: an
 answer given before any lookup is sent back once, and every answer is checked; findings go
@@ -27,6 +31,12 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "API name or description"}},
                        "required": ["query"]}}},
     {"type": "function", "function": {
+        "name": "fetch_page",
+        "description": "Read one documentation page in full. Use it when a passage from search_docs is cut "
+                       "off, or when the page also describes parameters and return values you still need.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "http(s) URL, e.g. from a search_docs result"}},
+                       "required": ["url"]}}},
+    {"type": "function", "function": {
         "name": "check_code",
         "description": "Check Python code against the installed library version: syntax, imports, attribute "
                        "names, keyword arguments and a static type check. It does not run any tests.",
@@ -40,8 +50,8 @@ SYSTEM = ("You write Python code that must run with one specific version of a li
           "memory disagree, follow the documentation. check_code inspects the version that is actually "
           "installed, so when it disagrees with the documentation (which may describe a newer version), "
           "check_code is right. If something does not exist in this version, do not keep searching for it: "
-          "implement that behaviour yourself with what the version does have. Check your code with check_code "
-          "before you answer. The "
+          "implement that behaviour yourself with what the version does have. If a passage is cut off, fetch_page "
+          "reads the whole page. Check your code with check_code before you answer. The "
           "final answer is the complete code (including the given imports and signature) in a single ```python "
           "block.")
 
@@ -139,12 +149,22 @@ class Harness:
                     result = self.search(p, args.get("query", ""))
                     log.append({"tool": name, "query": args.get("query", ""), "s": time.time() - t0,
                                 "found": not result.startswith("No ")})
+                elif name == "fetch_page":
+                    url = args.get("url", "").strip()
+                    t0 = time.time()
+                    page = magnet.fetch(url, max_chars=12000)
+                    if page.get("ok"):
+                        head = page.get("final_url") or url
+                        result = f"[{head}]\n{page.get('text', '')}"[:12000]
+                    else:
+                        result = f"Could not read {url}: {page.get('error') or 'fetch failed'}"
+                    log.append({"tool": name, "url": url, "ok": bool(page.get("ok")), "s": time.time() - t0})
                 elif name == "check_code":
                     code = extract_code(args.get("code", ""), p) or code
                     result = self.check(p, args.get("code", ""))
                     log.append({"tool": name, "ok": result.startswith("No problems"), "result": result[:300]})
                 else:
-                    result = f"Unknown function `{name}`. Available: search_docs, check_code."
+                    result = f"Unknown function `{name}`. Available: search_docs, fetch_page, check_code."
                     log.append({"tool": name})
                 msgs.append({"role": "assistant", "content": visible[:call.start()].strip(),
                              "tool_calls": [{"function": {"name": name, "arguments": args}}]})

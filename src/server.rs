@@ -32,7 +32,7 @@ const ROUTES: &[&str] = &[
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_LEARN_BODY_BYTES: usize = 1024 * 1024;
 const MAX_K: usize = 20;
-const MAX_FETCH_CHARS: usize = 100_000;
+pub(crate) const MAX_FETCH_CHARS: usize = 100_000;
 const MAX_BUDGET_MS: u64 = 120_000;
 const MAX_RATE_KEYS: usize = 10_000;
 

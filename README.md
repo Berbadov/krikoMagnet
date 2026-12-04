@@ -31,7 +31,9 @@ Rewritten as a single minimal Rust binary (`magnet`) with Bun TypeScript tooling
 5. **Serve & MCP** ([src/main.rs](src/main.rs), [src/server.rs](src/server.rs)) —
    CLI, Axum HTTP server (`POST /search`, `POST /fetch`, `GET /health`, `GET /metrics`,
    `POST /cache/clear-queries`, `POST /learn`, `GET /learn/stats`), and stdio
-   MCP server (`magnet_search`, `magnet_fetch`, `magnet_health`).
+   MCP server (`magnet_search`, `magnet_fetch`, `magnet_health`; `magnet_search` takes
+   `include_text` and `magnet_fetch` takes `max_chars` for clients that read the page
+   themselves, e.g. the coding agent).
 6. **Learn** ([src/learn.rs](src/learn.rs)) — anonymous, k-gated aggregates
    about products and sources improve ranking and grow the index; see
    [Learning and privacy](#learning-and-privacy).
