@@ -59,6 +59,28 @@ def _ver(s: str) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", s)[:3])
 
 
+def _at_anchor(text: str, url: str, window: int = 4000) -> str:
+    """The part of a page around the anchor the URL points at.
+
+    Sphinx keeps a whole module on one page (`sympy/integrals.html` carries every transform), so a
+    fetched page arrives as tens of thousands of characters. Handed all of it, a small model stops
+    answering and starts quoting: one run ended with pasted documentation instead of code. A window
+    around the anchor is what was asked for.
+    """
+    if not text:
+        return ""
+    frag = url.split("#", 1)[1] if "#" in url else ""
+    for needle in (frag, frag.rsplit(".", 1)[-1] if frag else ""):
+        if not needle or len(needle) < 4:
+            continue
+        at = text.lower().find(needle.lower())
+        if at < 0:
+            continue
+        start = max(0, at - 300)
+        return text[start:start + window]
+    return text[:window]
+
+
 def version_notes(results: list[dict], query: str, p: dict) -> list[str]:
     """`New in version X` notes for the queried symbol, judged against the pinned version."""
     sym = re.findall(r"[A-Za-z_][\w.]*", query)
@@ -68,10 +90,19 @@ def version_notes(results: list[dict], query: str, p: dict) -> list[str]:
     pinned, lib = _ver(p["version"]), p["library"]
     out: list[str] = []
     for r in results:
-        if not (r.get("title") or "").rsplit(".", 1)[-1] == name and name not in (r.get("url") or "").rsplit("/", 1)[-1]:
-            continue  # only the symbol's own page: other pages' notes are about other things
+        url, title = r.get("url") or "", r.get("title") or ""
+        # Only the symbol's own API page speaks for the symbol. Release notes and tutorials carry
+        # notes for other symbols, and claiming "this does not exist in your version" from a page
+        # that is not even version-pinned (pandas serves only /docs/) sent the model down a wrong path.
+        own_page = f"/generated/{name}.html" in url or title.rsplit(".", 1)[-1] == name
+        changelog = any(t in url for t in ("/release", "release-", "whatsnew", "changelog", "/news"))
+        unpinned = any(t in url for t in ("/latest/", "/stable/", "/dev/", "/main/", "/master/")) or "pandas.pydata.org/docs/" in url
+        if not own_page or changelog:
+            continue
         for kind, v in re.findall(r"(New in version|Added in version|Changed in version|Deprecated since version)"
                                   r"\s*:?\s*v?(\d+\.\d+(?:\.\d+)?)", r.get("clean_markdown") or ""):
+            if unpinned:
+                continue  # the page describes another version; check_code is the authority here
             if kind in ("New in version", "Added in version") and _ver(v) > pinned:
                 note = (f"`{name}` was added in {lib} {v}, after {lib}=={p['version']}: it does not exist in this "
                         "version. Implement the behaviour yourself with what this version has.")
@@ -124,12 +155,58 @@ class Harness:
             return f"No problems found against the installed {pin} (this does not run tests)."
         return f"Problems found against the installed {pin}:\n- " + "\n- ".join(issues)
 
+    def seed_lookup(self, p: dict) -> str:
+        """One small docs lookup before the model speaks, from the task statement.
+
+        The model's own first query is often a vague description of the problem, which returns the
+        wrong page and costs a turn to notice. The task statement names the behaviour to implement,
+        which is what docs search answers best; the starting code comes second, because a fragment
+        of code names objects, not intentions.
+
+        Kept deliberately small. A wrong page in the first message is worse than no page: it reads
+        as authoritative, and a run that seeds three long passages and searches anyway pays for the
+        passages and the search. One page with real text, and nothing at all when the search is
+        unsure.
+        """
+        from coding.agent_code import dotted_from_code
+
+        pin = f"{p['library']}=={p['version']}"
+        names = dotted_from_code(p["starting_code"])[:3]
+        queries = [f"{pin} {p['problem']}"]
+        if names:
+            queries.append(f"{pin} {' '.join(names)}")
+        try:
+            outs = magnet.search_many(queries, k=3)
+        except Exception:
+            return ""
+        seen, picked = set(), []
+        for q, out in zip(queries, outs):
+            for ps in best_passages(out.get("results", []), q, n=2):
+                if ps.url in seen or not ps.text.strip():
+                    continue
+                seen.add(ps.url)
+                picked.append(ps)
+            if picked:
+                break
+        # one page with real text, or nothing: a thin snippet is a guess, and a guess in the
+        # first message steers the whole run
+        if not picked or len(picked[0].text) < 400:
+            return ""
+        ps = picked[0]
+        return f"[{ps.title}] ({ps.url})\n{ps.text[:1200]}"
+
     def solve(self, p: dict, task: str) -> dict:
         pin = f"{p['library']}=={p['version']}"
-        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
+        seeded = self.seed_lookup(p)
+        first = task
+        if seeded:
+            first = (task + "\n\nOne page from the " + pin + " docs that may answer this, retrieved before you"
+                     " start (unverified: if it does not cover the task, search_docs instead):\n\n" + seeded)
+        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": first}]
         log: list[dict] = []
         transcript: list[dict] = []  # every turn's full output, thinking included, and what came back
-        code, nudged, repairs, toks, llm_s = "", False, 0, 0, 0.0
+        code, nudged, repairs, toks, llm_s, last_call = "", False, 0, 0, 0.0, ("", "")
+        nocode_asked, repeats = False, 0
         n_msgs = len(msgs)
         for turn in range(self.max_turns):
             if transcript:
@@ -139,11 +216,26 @@ class Harness:
             toks += r["completion_tokens"]
             llm_s += r["wall_s"]
             transcript.append({"turn": turn + 1, "raw": r["text"], "tokens": r["completion_tokens"],
+                               "prefill_tokens": r.get("prefill_tokens"), "context_tokens": r.get("context_tokens"),
                                "forced": r.get("forced", False), "wall_s": round(r["wall_s"], 1)})
             visible = r["text"].rsplit("</think>", 1)[-1]
             call = _CALL.search(visible)
             if call:
                 name, args = call.group(1), dict(_PARAM.findall(call.group(2)))
+                if last_call == (name, repr(sorted(args.items()))):
+                    # The same call with the same arguments cannot return anything new. Stop before
+                    # paying for it, but give the model the one thing it is missing: an instruction
+                    # to answer. It re-fetched a page it already had and then pasted it back.
+                    if repeats == 0:
+                        repeats += 1
+                        log.append({"repeat": name})
+                        msgs.append({"role": "assistant", "content": visible.strip()})
+                        msgs.append({"role": "user", "content": "You already have that. Write the code for the "
+                                     "task now, in one ```python block."})
+                        continue
+                    log.append({"loop": name})
+                    break
+                last_call = (name, repr(sorted(args.items())))
                 if name == "search_docs":
                     t0 = time.time()
                     result = self.search(p, args.get("query", ""))
@@ -152,10 +244,10 @@ class Harness:
                 elif name == "fetch_page":
                     url = args.get("url", "").strip()
                     t0 = time.time()
-                    page = magnet.fetch(url, max_chars=12000)
+                    page = magnet.fetch(url, max_chars=24000)
                     if page.get("ok"):
                         head = page.get("final_url") or url
-                        result = f"[{head}]\n{page.get('text', '')}"[:12000]
+                        result = f"[{head}]\n{_at_anchor(page.get('text', ''), url)}"
                     else:
                         result = f"Could not read {url}: {page.get('error') or 'fetch failed'}"
                     log.append({"tool": name, "url": url, "ok": bool(page.get("ok")), "s": time.time() - t0})
@@ -172,11 +264,27 @@ class Harness:
                 continue
             code = extract_code(visible, p)
             msgs.append({"role": "assistant", "content": visible.strip()})
+            if not code and not nocode_asked:
+                # it answered with prose, usually after a long fetch: ask for the code block alone
+                nocode_asked = True
+                log.append({"repair": "no-code"})
+                msgs.append({"role": "user", "content": "Your answer contains no Python code block. Reply with the "
+                             "complete code for the task in one ```python block, and nothing else."})
+                continue
             if not any(x.get("tool") == "search_docs" for x in log) and not nudged:
                 nudged = True
-                log.append({"nudge": "lookup"})
-                msgs.append({"role": "user", "content": f"Before the final answer, look up the {p['library']} APIs "
-                             f"you used with search_docs and make sure they exist and behave this way in {pin}."})
+                docs = self.seed_lookup(p)
+                log.append({"nudge": "lookup", "found": bool(docs)})
+                if docs:
+                    # Asking it to look is not enough: a model that believes the task needs no
+                    # library API argues with the instruction and repeats its last tool call.
+                    msgs.append({"role": "user", "content": "A page from the docs that may answer this:\n\n" + docs
+                                 + "\n\nCorrect anything in your answer that disagrees with it, and check_code "
+                                 "before you finish."})
+                else:
+                    msgs.append({"role": "user", "content": f"Before the final answer, look up the {p['library']} "
+                                 "APIs you used with search_docs and make sure they exist and behave this way "
+                                 f"in {pin}."})
                 continue
             issues = check_all(p, code)
             if issues and repairs < self.repairs:
