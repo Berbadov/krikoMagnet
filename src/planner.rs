@@ -5,7 +5,7 @@ use std::path::Path;
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::text::{fold, query_terms};
+use crate::text::{fault_intent, fold, is_model_token, query_terms};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Method {
@@ -661,6 +661,28 @@ pub fn plan_sites(
         // a query naming a documented package is a docs/code query: keep the docs
         // plus code-capable sites (Stack Overflow), not encyclopedia/paper sources
         scored.retain(|(_, s)| s.library.is_some() || s.topics.iter().any(|t| t == "code"));
+    }
+
+    // "anker a1652 problems" is a question about a thing that exists in a shop and
+    // fails in a home. Scholarly and code sources answer a different question, and
+    // their pages outranked the real ones on words alone: do not plan them.
+    let names_a_product = terms
+        .iter()
+        .any(|t| is_model_token(t) || crate::discover::BRAND_TERMS.contains(&t.as_str()));
+    if names_a_product && fault_intent(query) {
+        const OFF_TOPIC: &[&str] = &[
+            "science",
+            "medicine",
+            "law",
+            "finance",
+            "standards",
+            "engineering",
+            "code",
+            "docs",
+        ];
+        scored.retain(|(_, s)| {
+            s.library.is_none() && s.topics.iter().any(|t| !OFF_TOPIC.contains(&t.as_str()))
+        });
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
     let selected: Vec<Site> = scored

@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::discover::{BRAND_TERMS, generic_set};
 use crate::extract::SOFT_MIN_CHARS;
 use crate::text::{
-    is_model_token, match_tokens, product_aliases, query_terms, stem_token, tokenize,
+    fault_intent, fault_signal, is_model_token, match_tokens, product_aliases, query_terms,
+    stem_token, tokenize,
 };
 
 const BODY_CHARS: usize = 4000;
@@ -79,6 +80,21 @@ fn tokens(r: &Value, body_chars: usize) -> HashSet<String> {
     ))
 }
 
+pub(crate) fn says_whats_wrong(r: &Value) -> bool {
+    let body: String = r["clean_markdown"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(BODY_CHARS)
+        .collect();
+    fault_signal(&format!(
+        "{} {} {}",
+        r["title"].as_str().unwrap_or(""),
+        r["snippet"].as_str().unwrap_or(""),
+        body
+    ))
+}
+
 /// Scores whether a result list answers the query well enough to skip a paid fallback.
 ///
 /// Query concepts are the query terms minus stopwords and generic intent words (review, recall,
@@ -94,12 +110,19 @@ fn tokens(r: &Value, body_chars: usize) -> HashSet<String> {
 /// `confidence = best_coverage * min(1, (matches + 1) / 3)` over identity-matching results, so
 /// one full match scores 0.67 and two or more score their coverage. The response is
 /// `sufficient` when at least one result matches.
+///
+/// When the query asks what goes wrong (`problem`, `fault`, `recall`, `sorun`, ...), a match
+/// must also state a fault. A product hub, a spec sheet or a shop page that names the product
+/// but never says what fails is not an answer to that question, so it neither counts nor
+/// makes the response sufficient.
 pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
     let concepts = concepts(query);
+    let want_fault = fault_intent(query);
     let mut usable_n = 0usize;
     let mut matches = 0usize;
     let mut best_cov = 0.0f64;
     let mut identity_seen = false;
+    let mut fault_seen = false;
     for r in results.iter().filter(|r| usable(r, fetched)) {
         usable_n += 1;
         let head = tokens(r, HEAD_CHARS);
@@ -111,6 +134,10 @@ pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
             continue;
         }
         identity_seen = true;
+        if want_fault && !says_whats_wrong(r) {
+            continue;
+        }
+        fault_seen = true;
         let full = tokens(r, BODY_CHARS);
         let cov = if concepts.is_empty() {
             1.0
@@ -137,6 +164,8 @@ pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
         Some("no result could be fetched and extracted")
     } else if !identity_seen {
         Some("no result names the brand, model or number in the query")
+    } else if want_fault && !fault_seen {
+        Some("results name the product but none says what goes wrong with it")
     } else {
         Some("results only partly cover the query terms")
     };
@@ -156,6 +185,7 @@ pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
             "best_coverage": (best_cov * 1000.0).round() / 1000.0,
             "concepts": concepts.len(),
             "identity_terms": identity,
+            "fault_intent": want_fault,
         }
     })
 }
@@ -235,11 +265,26 @@ mod tests {
         let door = page(
             "https://a.test/samsung-refrigerator-door",
             "Samsung refrigerator door seal",
-            "The door gasket wears out.",
+            "The door gasket is a rubber seal around the opening.",
         );
         let v = assess("samsung refrigerator ice maker problem", &[door], true);
         assert_eq!(v["sufficient"], false);
-        assert_eq!(v["reason"], "results only partly cover the query terms");
+        assert_eq!(
+            v["reason"],
+            "results name the product but none says what goes wrong with it"
+        );
+        assert_eq!(v["confidence_signals"]["fault_intent"], true);
+
+        let door_fault = page(
+            "https://a.test/samsung-refrigerator-door",
+            "Samsung refrigerator door seal",
+            "The door gasket wears out and the fridge leaks water.",
+        );
+        let v = assess(
+            "samsung refrigerator ice maker problem",
+            &[door_fault],
+            true,
+        );
         assert_eq!(v["confidence_signals"]["best_coverage"], 0.5);
 
         let f28 = page(

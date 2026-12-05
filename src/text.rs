@@ -40,6 +40,146 @@ const PRODUCT_GROUPS: &[&[&str]] = &[
     &["drain", "tahliye", "bosaltma"],
 ];
 
+/// Words that mark a page as saying *what goes wrong*, folded to ASCII, across the
+/// languages Kriko's evidence actually comes in. A page about a product hub, a
+/// price listing or a spec sheet carries none of these, which is what separates
+/// "we found the thing" from "we found what is wrong with it".
+///
+/// Deliberately absent: `problem`, `issue`, `error`, `fail`. In academic and
+/// software text those words introduce questions and stack traces rather than
+/// faults in a product, and including them made a paper titled "a problem about
+/// infinite Galois extensions" pass as a fault report for a Bosch appliance.
+pub const FAULT_STEMS: &[&str] = &[
+    "fault",
+    "faulty",
+    "defect",
+    "defekt",
+    "defektli",
+    "broken",
+    "recall",
+    "complaint",
+    "leak",
+    "overheat",
+    "warranty",
+    "repair",
+    "glitch",
+    "crash",
+    "malfunction",
+    "failure",
+    "reklamation",
+    "panne",
+    "probleme",
+    "problema",
+    "guasto",
+    "difetto",
+    "sorun",
+    "sikayet",
+    "ariza",
+    "bozuk",
+    "bozuldu",
+    "calismiyor",
+    "tamir",
+    "garanti",
+    "sizinti",
+    "akitiyor",
+    "isinmiyor",
+    "durmuyor",
+];
+
+/// Words that ask what goes wrong. These mark the *question*, not the page: a
+/// reader asking "bosch problems" wants a fault, while a page merely saying
+/// "problem" may be a maths paper.
+pub const FAULT_INTENT_WORDS: &[&str] = &[
+    "problem",
+    "problems",
+    "issue",
+    "issues",
+    "fault",
+    "faults",
+    "error",
+    "errors",
+    "recall",
+    "recalls",
+    "complaint",
+    "complaints",
+    "warranty",
+    "garanti",
+    "sorun",
+    "sorunlar",
+    "ariza",
+    "arizalar",
+    "sikayet",
+    "sikayetler",
+    "defect",
+    "broken",
+    "bozuk",
+    "fix",
+    "tamir",
+];
+
+/// Failure statements that only exist as phrases; folding turns the apostrophes
+/// into spaces, so `won't` is written `won t` here.
+pub const FAULT_PHRASES: &[&str] = &[
+    "not working",
+    "not work",
+    "stopped working",
+    "stops working",
+    "does not work",
+    "doesn t work",
+    "won t turn on",
+    "no longer works",
+    "keeps stopping",
+    "shuts off",
+    "wears out",
+    "gave out",
+];
+
+fn fault_stems() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| FAULT_STEMS.iter().copied().collect())
+}
+
+/// A word list is written in plain dictionary form, while a page says `defective`,
+/// `arizasi` or `calismiyor`, whose stems are `defect`, `ariza` and `calism`. So a
+/// token matches when either its folded form or its stem is in the list, or when
+/// its stem begins with a listed word of five letters or more.
+fn is_listed(token: &str, words: &HashSet<&str>) -> bool {
+    let raw = fold(token);
+    if words.contains(raw.as_str()) {
+        return true;
+    }
+    let stem = stem_token(&raw);
+    words.contains(stem.as_str())
+        || words
+            .iter()
+            .any(|w| w.len() >= 5 && (stem.starts_with(w) || raw.starts_with(w)))
+}
+
+/// True when the text states a fault, a defect, a recall or a repair.
+///
+/// Phrases are matched on the folded text because they span tokens.
+pub fn fault_signal(text: &str) -> bool {
+    let stems = fault_stems();
+    if tokenize(text).iter().any(|t| is_listed(t, stems)) {
+        return true;
+    }
+    let collapsed: String = fold(text)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    FAULT_PHRASES.iter().any(|p| collapsed.contains(p))
+}
+
+/// True when the query asks what is wrong rather than what is for sale.
+pub fn fault_intent(query: &str) -> bool {
+    let intent: HashSet<&str> = FAULT_INTENT_WORDS.iter().copied().collect();
+    let stems = fault_stems();
+    query_terms(query, true)
+        .iter()
+        .any(|t| is_listed(t, &intent) || is_listed(t, stems))
+}
+
 fn stopwords() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| STOPWORDS.iter().copied().collect())
@@ -355,5 +495,26 @@ mod tests {
             unslug("https://www.rtings.com/tv/reviews/lg/c1-oled.html?foo=1"),
             "tv reviews lg c1 oled"
         );
+    }
+
+    #[test]
+    fn fault_intent_is_the_question_fault_signal_is_the_answer() {
+        assert!(fault_intent("anker a1652 problems"));
+        assert!(fault_intent("camasir makinesi sikayet"));
+        assert!(!fault_intent("anker a1652 price"));
+        assert!(!fault_intent("samsung galaxy s24 specs"));
+
+        assert!(fault_signal("The hinge broke and Dell refused the repair"));
+        assert!(fault_signal("Cihaz acildiktan sonra calismiyor"));
+        assert!(fault_signal(
+            "Why is my tablet not working after the update?"
+        ));
+        // A paper that merely says "problem" is not a page about a faulty product.
+        assert!(!fault_signal(
+            "A problem about infinite Galois extensions of Q"
+        ));
+        assert!(!fault_signal(
+            "Buy the Anker 621 MagGo power bank, price 49.99"
+        ));
     }
 }

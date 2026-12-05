@@ -179,13 +179,25 @@ How it is computed ([src/confidence.rs](src/confidence.rs)):
 3. A usable result **matches** when every identity concept appears in its URL,
    title, snippet or first 500 extracted characters, and at least 66% of all
    concepts appear in those fields plus the first 4000 extracted characters.
-4. `confidence = best_coverage × min(1, (matches + 1) / 3)`; one full match
+4. When the query asks what goes wrong (`problem`, `fault`, `recall`, `sorun`,
+   `arıza`, ...), a matching result must also **say what goes wrong**: a failure
+   word (`fault`, `defect`, `broken`, `recall`, `repair`, `şikayet`, `arıza`, ...)
+   or phrase (`not working`, `stops working`, ...) in its title, snippet or first
+   4000 extracted characters. A product hub, a spec sheet or a shop page that
+   names the product but never says what fails is not an answer to "what goes
+   wrong with this", so it neither matches nor makes the response sufficient.
+   The words that ask the question and the words that answer it are different
+   lists on purpose: `problem` is a question, and a paper titled "a problem
+   about infinite Galois extensions" is not a page about a faulty appliance.
+5. `confidence = best_coverage × min(1, (matches + 1) / 3)`; one full match
    scores `0.667`, two or more score their coverage. It is a graded score for
    callers that want their own cut-off.
-5. `sufficient = matches ≥ 1`. When it is false, `reason`
+6. `sufficient = matches ≥ 1`. When it is false, `reason`
    says why: `no results`, `no result could be fetched and extracted`,
-   `no result names the brand, model or number in the query`, or
-   `results only partly cover the query terms`.
+   `no result names the brand, model or number in the query`,
+   `results name the product but none says what goes wrong with it`, or
+   `results only partly cover the query terms`. `confidence_signals.fault_intent`
+   reports whether the fault rule was applied.
 
 Calibration on the cached top-5 payloads of the 66 eval queries, labelled with
 [eval/queries.jsonl](eval/queries.jsonl) and

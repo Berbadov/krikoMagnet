@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use url::Url;
 
-use crate::confidence::assess;
+use crate::confidence::{assess, says_whats_wrong};
 use crate::discover::{
     Candidate, CircuitBreaker, DiscoveryResult, SitemapMem, base_domain, discover,
     health_query_for, run_site, to_rank_inputs,
@@ -21,7 +21,7 @@ use crate::learn::{
 };
 use crate::log;
 use crate::planner::{Registry, load_registry, load_tranco};
-use crate::ranker::rank_docs;
+use crate::ranker::{QuerySignals, rank_docs};
 use crate::scout::SourceTrustStore;
 use crate::text::{ranker_query, sha16, unslug};
 
@@ -526,7 +526,8 @@ impl Searcher {
 
         let rank_inputs = to_rank_inputs(&disc.candidates);
         let r_query = ranker_query(query);
-        let ranked = rank_docs(&r_query, &rank_inputs, &self.tranco, now_epoch());
+        let signals = QuerySignals::from_query(query);
+        let ranked = rank_docs(&r_query, &rank_inputs, &self.tranco, now_epoch(), &signals);
         let orig: HashMap<String, &Candidate> = disc
             .candidates
             .iter()
@@ -659,6 +660,11 @@ impl Searcher {
             }
         }
 
+        if signals.fault && fetch_pages {
+            // Ranking runs on titles and snippets, before any page is read. Once the
+            // pages are here, the ones that actually say what goes wrong belong first.
+            results.sort_by_key(|r| !says_whats_wrong(r));
+        }
         let verdict = assess(query, &results, fetch_pages);
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let mut payload = json!({
