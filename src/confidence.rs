@@ -56,6 +56,36 @@ fn concepts(query: &str) -> Vec<Concept> {
     out
 }
 
+/// The words in the query that name *which* product: model codes (`c1`, `a1652`),
+/// bare numbers (`18`), known brands, and the query's leading word, which is how a
+/// reader names the thing before saying anything about it (`dyson v12 stops on
+/// max`). Everything else in a question is description, so it must not be
+/// required of a page: a query with four extra words would otherwise demand a page
+/// that repeats all four.
+pub fn identity_terms(query: &str) -> Vec<String> {
+    let generic = generic_set();
+    let terms: Vec<String> = query_terms(query, false)
+        .into_iter()
+        .filter(|t| !generic.contains(t.as_str()))
+        .collect();
+    let lead = terms
+        .iter()
+        .find(|t| t.len() >= 3 && t.bytes().any(|b| b.is_ascii_alphabetic()));
+    let mut out: Vec<String> = Vec::new();
+    for t in &terms {
+        let names_a_product = is_model_token(t)
+            || (t.len() <= 4 && t.bytes().all(|b| b.is_ascii_digit()))
+            || BRAND_TERMS.contains(&t.as_str())
+            || Some(t) == lead;
+        // Whole words, not stems: stemming turns `anker` into `ank`, which would
+        // make a page about Ankara name the Anker power bank in the query.
+        if names_a_product && !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
 fn usable(r: &Value, fetched: bool) -> bool {
     if !fetched {
         return true;
@@ -202,6 +232,23 @@ mod tests {
             "status": 200,
             "clean_markdown": format!("{body} {}", "filler text ".repeat(40)),
         })
+    }
+
+    #[test]
+    fn descriptive_words_are_not_required_of_a_page() {
+        // The reader names the product, then says what happened to it.
+        assert_eq!(
+            identity_terms("dyson v12 stops on max"),
+            vec!["dyson".to_string(), "v12".to_string()]
+        );
+        assert_eq!(
+            identity_terms("beko camasir makinesi sorun"),
+            vec!["beko".to_string()]
+        );
+        assert_eq!(
+            identity_terms("anker a1652 problems"),
+            vec!["anker".to_string(), "a1652".to_string()]
+        );
     }
 
     #[test]

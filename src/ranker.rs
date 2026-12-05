@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 
-use crate::text::{fault_intent, fault_signal, query_terms, stem_token};
+use crate::text::{fault_intent, fault_signal};
 
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
@@ -32,19 +32,8 @@ pub struct QuerySignals {
 
 impl QuerySignals {
     pub fn from_query(query: &str) -> Self {
-        let generic = crate::discover::generic_set();
-        let mut identity: Vec<String> = Vec::new();
-        for token in query_terms(query, false) {
-            if generic.contains(token.as_str()) {
-                continue;
-            }
-            let stem = stem_token(&token);
-            if !identity.contains(&stem) {
-                identity.push(stem);
-            }
-        }
         Self {
-            identity,
+            identity: crate::confidence::identity_terms(query),
             fault: fault_intent(query),
         }
     }
@@ -197,7 +186,16 @@ pub fn rank_docs(
             let named = signals
                 .identity
                 .iter()
-                .filter(|t| doc_tokens[i].iter().any(|d| stem_token(d) == **t))
+                .filter(|t| {
+                    doc_tokens[i].iter().any(|d| {
+                        if t.bytes().any(|b| b.is_ascii_digit()) {
+                            // A model code names one thing: c1 is not c15.
+                            d == *t
+                        } else {
+                            d == *t || (t.len() >= 4 && d.starts_with(t.as_str()))
+                        }
+                    })
+                })
                 .count();
             sc += if named == signals.identity.len() {
                 IDENTITY_HIT
