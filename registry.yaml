@@ -115,6 +115,21 @@ sites:
         max_results: 30
     notes: "Search is JS-only; the sitemap lists brand and category complaint pages."
 
+  - id: sikayetvar
+    name: Şikayetvar
+    domain: sikayetvar.com
+    topics: [complaints, appliances, phones, computing, cars, boilers]
+    language: tr
+    region: tr
+    priority: 30
+    methods:
+      - type: url_pattern
+        templates:
+          - https://www.sikayetvar.com/{first}
+        max_results: 2
+        probes: 1
+    notes: "Largest single source of the claims Kriko cites. Site search (/arama?q=) is Disallow, but the brand page /{brand} is allowed: 200 with 13-16k chars of complaints and how the service handled them. {first} is the brand word of the query, folded (arcelik, not arçelik)."
+
   - id: whathifi
     name: What Hi-Fi?
     domain: whathifi.com
@@ -804,8 +819,6 @@ open_web:
   max_domains: 3
 
 skipped:
-  - domain: sikayetvar.com
-    reason: "Every request with the honest UA returned 429 / CAPTCHA; robots.txt lists no sitemap. Not bypassing."
   - domain: technopat.net
     reason: "Cloudflare 403 on the forum with the honest UA; no usable sitemap."
   - domain: sahibinden.com

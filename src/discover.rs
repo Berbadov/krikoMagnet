@@ -1608,15 +1608,26 @@ fn run_url_pattern(site: &Site, method: &Method, query: &str) -> AdapterOutcome 
         };
     }
     let slug = slugify(query);
+    // Brand pages on complaint sites and manufacturer support hubs are keyed by the
+    // product name alone, not by the question asked about it.
+    let first = query_terms(query, false)
+        .into_iter()
+        .next()
+        .map(|t| slugify(&t))
+        .unwrap_or_default();
     let mut cands = Vec::new();
     for tpl in &method.templates {
         let u = tpl
             .replace("{slug}", &slug)
+            .replace("{first}", &first)
             .replace("{query}", &q_encode(query));
         cands.push(Candidate {
             url: u.clone(),
             title: unslug(&u),
-            snippet: format!("{} {}", site.name, slug),
+            // Never echo the query here: a candidate that carries the query's own
+            // words would satisfy every identity check by construction and be
+            // reported as naming a model the page never mentions.
+            snippet: format!("{} {}", site.name, unslug(&u)),
             published: None,
             source: site.id.clone(),
             method: "url_pattern".into(),
@@ -1624,17 +1635,16 @@ fn run_url_pattern(site: &Site, method: &Method, query: &str) -> AdapterOutcome 
             body: String::new(),
         });
     }
-    let ranked = score_candidates(query, cands, method.max_results.unwrap_or(5));
+    // These URLs are constructed from a template rather than searched for, so term
+    // overlap cannot judge them: a brand page for "arçelik çamaşır makinesi sorun"
+    // is the brand page of a four-word question. Whether it is the right page is
+    // decided after it is read, by the identity and fault checks.
+    cands.truncate(method.max_results.unwrap_or(5).max(1));
     AdapterOutcome {
         site: site.id.clone(),
         method: "url_pattern".into(),
-        status: if ranked.is_empty() {
-            "no-results"
-        } else {
-            "ok"
-        }
-        .into(),
-        candidates: ranked,
+        status: if cands.is_empty() { "no-results" } else { "ok" }.into(),
+        candidates: cands,
         fetched: 0,
         error: None,
     }
@@ -2342,6 +2352,53 @@ mod tests {
         let ranked = score_candidates("samsung buzdolabı sorunu", cands, 5);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].url.contains("samsung_refrigerator"));
+    }
+
+    #[test]
+    fn url_pattern_reaches_the_brand_page_by_its_first_word() {
+        let site = Site {
+            id: "sikayetvar".into(),
+            name: "Sikayetvar".into(),
+            domain: "sikayetvar.com".into(),
+            topics: vec!["complaints".into()],
+            language: "tr".into(),
+            priority: None,
+            timeout_s: None,
+            index_max_age_days: None,
+            index_max_children: None,
+            methods: vec![],
+            library: None,
+            aliases: vec![],
+        };
+        let method = Method {
+            kind: "url_pattern".into(),
+            url: None,
+            urls: vec![],
+            include_children: vec![],
+            exclude_children: vec![],
+            max_sitemaps: None,
+            max_urls: None,
+            max_results: Some(2),
+            probes: None,
+            link_selector: None,
+            base_url: None,
+            items_path: None,
+            title: None,
+            snippet: None,
+            url_field: None,
+            url_template: None,
+            body_field: None,
+            date: None,
+            timeout: None,
+            templates: vec!["https://www.sikayetvar.com/{first}".into()],
+            max_query_terms: None,
+        };
+        let out = run_url_pattern(&site, &method, "Arçelik çamaşır makinesi sorun");
+        assert_eq!(out.status, "ok");
+        assert_eq!(
+            out.candidates[0].url, "https://www.sikayetvar.com/arcelik",
+            "the brand page is keyed by the folded first word, not by the question"
+        );
     }
 
     #[test]
