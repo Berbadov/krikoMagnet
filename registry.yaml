@@ -804,6 +804,51 @@ sites:
           - "https://pylint.readthedocs.io/en/latest/"
         max_results: 8
 
+  - id: lesimprimantes3d
+    name: Les Imprimantes 3D (forum)
+    domain: lesimprimantes3d.fr
+    topics: [repair, complaints, reviews]
+    language: fr
+    region: fr
+    methods:
+      - type: sitemap
+        urls:
+          - https://www.lesimprimantes3d.fr/sitemap_index.xml
+          - https://www.lesimprimantes3d.fr/forum/sitemap.php
+        include_children: ["content"]
+        max_sitemaps: 3
+        max_urls: 15000
+        max_results: 30
+    notes: "French 3D-printer forum: topic pages are owners describing what failed (clogged extruder, overheating nozzle). Promoted by magnet scout (p_golden=0.967)."
+
+  - id: darty
+    name: Darty après-vente
+    domain: darty.com
+    topics: [complaints, repair, appliances]
+    language: fr
+    region: fr
+    methods:
+      - type: sitemap
+        urls:
+          - https://sav.darty.com/sitemap-01.xml
+        max_urls: 15000
+        max_results: 30
+    notes: "After-sales forum: one thread per model with the fault the customer reported. Promoted by magnet scout (p_golden=0.985)."
+
+  - id: altroconsumo
+    name: Altroconsumo
+    domain: altroconsumo.it
+    topics: [complaints, reviews, recalls, appliances]
+    language: it
+    region: it
+    methods:
+      - type: sitemap
+        urls:
+          - https://www.altroconsumo.it/sitemap.xml
+        max_urls: 15000
+        max_results: 30
+    notes: "Italian consumer organisation: tested faults and recall notices per model. Promoted by magnet scout (p_golden=0.932)."
+
 open_web:
   # Best-effort open-web fallback, used only when the registry returns nothing.
   # The Common Crawl index maps URL patterns, not page text, so it can only
