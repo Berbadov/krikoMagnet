@@ -12,18 +12,14 @@ const ALPHA: f64 = 0.55;
 const BETA: f64 = 0.45;
 const GAMMA: f64 = 0.15;
 const DELTA: f64 = 0.70;
-/// A page that names every identity term is the product asked about; one that
-/// names none of them is about something else, whatever its words say.
+/// A page that names every identity term is about the product. A page that names none is about something else.
 const IDENTITY_HIT: f64 = 0.60;
 const IDENTITY_MISS: f64 = 0.50;
-/// A fault page is the answer to "what goes wrong"; a hub page is not. The swing
-/// here is deliberately as large as the discovery prior, so being the seller's own
-/// catalogue page does not outrank a page that states the fault.
+/// A fault page answers "what goes wrong". A hub page does not. The swing equals the discovery prior,
+/// so the seller's own catalogue page cannot outrank a page that states the fault.
 const FAULT_HIT: f64 = 0.45;
 const FAULT_MISS: f64 = 0.30;
 
-/// What the query asks for beyond its words: the exact product it names, and
-/// whether it asks what goes wrong rather than what the thing is.
 #[derive(Clone, Debug, Default)]
 pub struct QuerySignals {
     pub identity: Vec<String>,
@@ -135,7 +131,7 @@ pub fn rank_docs(
 
     for (i, toks) in doc_tokens.iter().enumerate() {
         freq.fill(0);
-        // Floor effective length at 0.65 * avgdl so short metadata-only stubs without snippets do not dominate rich abstracts.
+        // Floor the effective length at 0.65 * avgdl. Short metadata-only stubs without snippets then do not dominate rich abstracts.
         let dl = (toks.len() as f64).max(avgdl * 0.65);
         let mut matched = false;
         for t in toks {

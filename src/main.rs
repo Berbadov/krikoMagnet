@@ -668,7 +668,7 @@ async fn cmd_tranco() -> Result<i32, String> {
 }
 
 fn unzip_first_entry(zip: &[u8]) -> Result<String, String> {
-    // Minimal PK\x03\x04 local file header reader (handles deflate & data descriptor via CD lookup).
+    // Read the compressed size from the central directory. A local header can hold zero there when the entry uses a data descriptor.
     let eocd = zip
         .windows(4)
         .rposition(|w| w == b"PK\x05\x06")
@@ -705,8 +705,6 @@ fn unzip_first_entry(zip: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-// --- Stdio MCP server ----------------------------------------------------
-
 async fn cmd_mcp(args: &[String]) -> Result<i32, String> {
     let (cfg, _) = parse_search_cfg(args, 15_000)?;
     let searcher = Arc::new(Searcher::open(cfg)?);
@@ -738,7 +736,7 @@ where
             continue;
         };
         let Some(id) = req.get("id").cloned() else {
-            continue; // notification
+            continue;
         };
         let (s, sl, tx) = (searcher.clone(), slots.clone(), tx.clone());
         tokio::spawn(async move {
@@ -961,7 +959,7 @@ async fn mcp_search(
             "source": item["source"],
         });
         if include_text {
-            // A coding agent reads the page itself; 20k characters is several doc pages of prose.
+            // A coding agent reads the page itself. 20,000 characters hold several doc pages.
             row["clean_markdown"] = json!(text.chars().take(20_000).collect::<String>());
         }
         rows.push(row);

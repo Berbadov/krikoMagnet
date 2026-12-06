@@ -323,7 +323,7 @@ pub struct GetOpts {
     pub use_cache: bool,
     pub timeout_s: f64,
     pub conditional: bool,
-    /// Retries after the first attempt. A result page is worth one more try, not three.
+    /// Retries after the first attempt. A result page needs one retry, not three.
     pub retries: usize,
 }
 
@@ -558,9 +558,9 @@ impl Fetcher {
             return p;
         }
         let robots_url = format!("{origin}/robots.txt");
-        // Not paced, and it does not start the host's interval: robots.txt has to be read before
-        // the resource it governs, so pacing the pair only adds a second to every new host. Every
-        // other request still keeps >=1 s per host between itself and the previous one.
+        // Do not pace this request and do not start the host's interval. A robots.txt file must be read
+        // before the resource it governs, so pacing the pair adds a second to every new host.
+        // Every other request keeps at least 1 s per host between itself and the previous one.
         let mut hdrs = HashMap::new();
         hdrs.insert("User-Agent".into(), USER_AGENT.into());
         let resp = {
@@ -841,7 +841,6 @@ mod tests {
         assert!(ok1.ok());
         assert_eq!(ok1.text, "hello world");
 
-        // Force expiry of cache entry and verify 304 conditional refresh
         {
             let conn = fetcher.conn.lock().unwrap_or_else(PoisonError::into_inner);
             conn.execute("UPDATE http_cache SET fetched_at = 0", [])

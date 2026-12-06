@@ -1,26 +1,12 @@
-//! Version-exact API documentation search over Sphinx `searchindex.js`.
-//!
-//! Most Python libraries publish Sphinx docs per release, and every Sphinx
-//! build ships a static `searchindex.js`: page names, titles, a stemmed term
-//! index and the API object inventory (`module.Class.method` -> page#anchor).
-//! Fetching that one file (politely, through the normal fetcher and its cache)
-//! lets Magnet search the docs *for the exact version a query pins*
-//! (`scipy==1.9.2 weighted minkowski distance`) without any search API.
-//!
-//! Registry sites opt in with `library:` and a `sphinx_index` method whose
-//! `urls` are doc-root templates tried in order (`{version}`, `{minor}`,
-//! `{major}` placeholders; a template without placeholders is the
-//! version-agnostic fallback). `url_template` may override the page link form
-//! (default `{root}{docname}.html`; dirhtml builds use `{root}{docname}/`).
+//! Version-exact docs search over Sphinx `searchindex.js`.
+//! Every Sphinx build ships this static file. Fetching it lets Magnet search the docs for the pinned version without a search API.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Number, Value};
 
-// ------------------------------------------------------------------ JS parse
-
-/// Parse a JS object/array literal as emitted by Sphinx (bare or quoted keys).
+/// Sphinx emits JS literals with bare keys, so `serde_json` cannot parse them.
 pub fn parse_js_literal(src: &str) -> Option<Value> {
     let mut p = Js {
         b: src.as_bytes(),
@@ -176,8 +162,6 @@ impl Js<'_> {
     }
 }
 
-// --------------------------------------------------------------- the index
-
 #[derive(Debug)]
 pub struct Obj {
     pub full: String,
@@ -194,8 +178,8 @@ pub struct DocsIndex {
     terms: HashMap<String, Vec<usize>>,
     titleterms: HashMap<String, Vec<usize>>,
     pub objects: Vec<Obj>,
-    /// Distinct indexed terms per page, the only length signal a Sphinx index carries: it stores
-    /// which pages a term appears on, not how often. Pages without it win every query by bulk.
+    /// Distinct indexed terms per page. Sphinx stores which pages a term appears on, not how often,
+    /// so this is the only length signal. Without it, large pages win every query.
     doclen: Vec<u32>,
     avg_len: f64,
 }
@@ -222,7 +206,6 @@ fn str_list(v: &Value) -> Vec<String> {
 }
 
 impl DocsIndex {
-    /// Parse the body of a `searchindex.js` (`Search.setIndex({...})`).
     pub fn parse(js: &str, root: &str) -> Option<Self> {
         let start = js.find("setIndex(")? + "setIndex(".len();
         let v = parse_js_literal(&js[start..])?;
@@ -243,7 +226,6 @@ impl DocsIndex {
         };
         let (terms, titleterms) = (map("terms"), map("titleterms"));
 
-        // objnames: {"0": ["py", "module", "Python module"], ...}
         let kind_of = |t: u64| -> String {
             v["objnames"][t.to_string()]
                 .as_array()
@@ -279,7 +261,7 @@ impl DocsIndex {
                     }
                 };
                 match entries {
-                    // Sphinx >= 5: [[doc, type, prio, anchor, name], ...]
+                    // Sphinx 5 and later: [[doc, type, prio, anchor, name], ...]
                     Value::Array(list) => {
                         for e in list {
                             if let Some(a) = e.as_array() {
@@ -288,7 +270,7 @@ impl DocsIndex {
                             }
                         }
                     }
-                    // older: {name: [doc, type, prio, anchor]}
+                    // Older Sphinx: {name: [doc, type, prio, anchor]}
                     Value::Object(o) => {
                         for (name, e) in o {
                             if let Some(a) = e.as_array() {
@@ -322,8 +304,8 @@ impl DocsIndex {
         })
     }
 
-    /// Docs matching a query term: exact Sphinx (Porter) stems, or stems that
-    /// are a short prefix of the query word ("distances" -> "distanc").
+    /// Sphinx stores Porter stems. Cut up to three letters from the query word to find the stem
+    /// (`distances` -> `distanc`).
     fn stem_hits<'a>(map: &'a HashMap<String, Vec<usize>>, term: &str) -> Vec<&'a Vec<usize>> {
         if let Some(d) = map.get(term) {
             return vec![d];
@@ -340,7 +322,7 @@ impl DocsIndex {
                 break;
             }
         }
-        // Porter: y -> i ("frequency" -> "frequenc", "apply" -> "appli")
+        // Porter turns a final `y` into `i`: `apply` -> `appli`.
         if out.is_empty() && term.ends_with('y') {
             let alt = format!("{}i", &term[..term.len() - 1]);
             if let Some(d) = map.get(&alt) {
@@ -361,7 +343,6 @@ impl DocsIndex {
                     for &d in docs {
                         *doc_score.entry(d).or_default() += w * idf;
                         if w < 2.0 {
-                            // how many of the query's words this page carries at all
                             *coverage.entry(d).or_default() += 1;
                         }
                     }
@@ -369,7 +350,6 @@ impl DocsIndex {
             }
         }
         let mut hits: Vec<DocHit> = Vec::new();
-        // API objects: name parts against query words and dotted names
         for o in &self.objects {
             let lower = o.full.to_lowercase();
             let parts: Vec<&str> = lower.split('.').collect();
@@ -380,9 +360,9 @@ impl DocsIndex {
             for d in dotted {
                 let dn = fold_name(d);
                 if lower == *d {
-                    s += 34.0; // the name exactly as asked
+                    s += 34.0;
                 } else if folded == dn {
-                    s += 28.0; // the same name, modulo a private underscore
+                    s += 28.0;
                 } else if folded.ends_with(&format!(".{dn}")) {
                     s += 14.0;
                 } else if dn.ends_with(&format!(".{}", fold_name(last))) && last.len() > 2 {
@@ -394,10 +374,9 @@ impl DocsIndex {
                 if t.len() < 3 {
                     continue;
                 }
-                // How rare the word is here says how much a name match means: every page of a
-                // library mentions "value" and "points", so an object named for one is not the
-                // answer to a question about one. Without this, `numpy.char.join` beat
-                // `numpy.stack` for "join a sequence of arrays".
+                // Weight a name match by the rarity of the word. Every page mentions "value", so an object
+                // named `value` does not answer a question about it. Without this weight, `numpy.char.join`
+                // beat `numpy.stack` for "join a sequence of arrays".
                 let word_weight = (self.idf_of(t) / 3.0).min(1.0);
                 if last == t {
                     s += 6.0 * word_weight;
@@ -410,21 +389,20 @@ impl DocsIndex {
                 } else if parts.iter().any(|p| p == t) {
                     s += 0.8 * word_weight;
                 } else if words.iter().any(|w| is_abbreviation(w, t)) {
-                    // docs abbreviate in names and spell out in prose: hist/histogram,
-                    // eig/eigenvalues, interp/interpolate, quad/quadrature
+                    // Docs abbreviate in names and spell out in prose: `hist`/`histogram`, `eig`/`eigenvalues`.
                     s += 4.0 * word_weight;
                     matched += 1;
                 }
             }
             if matched > 1 {
-                // covering more of the question is worth more than matching one word harder
+                // Covering more query words counts more than matching one word harder.
                 s *= 1.0 + 0.5 * (matched - 1) as f64;
             }
             if s > 0.0 {
-                // canonical, shallow names first: `numpy.prod` before `numpy.ma.MaskedArray.prod`
+                // Prefer shallow names: `numpy.prod` before `numpy.ma.MaskedArray.prod`.
                 s += 1.5 / parts.len() as f64;
-                // The page says what the object is for, and breaks ties between same-name
-                // objects; a name-only match is a guess about intent.
+                // The page score breaks ties between objects with the same name.
+                // A name-only match is a guess about intent.
                 s += 0.5 * doc_score.get(&o.doc).copied().unwrap_or(0.0);
                 hits.push(DocHit {
                     url: format!("{}#{}", self.page_url(o.doc, link), o.anchor),
@@ -451,17 +429,15 @@ impl DocsIndex {
                     .iter()
                     .any(|w| *w == base || base.ends_with(&format!(".{w}")));
             if own {
-                // the page generated for the symbol itself, e.g. reference/generated/numpy.convolve
+                // The page generated for the symbol, for example `reference/generated/numpy.convolve`.
                 score += 20.0;
             } else if is_changelog(docname) {
-                // Release notes name every symbol of the version, so they match a task description
-                // harder than the reference page that answers it, and answer "when did this
-                // change" instead of "how do I do this". They crowded the top of natural-language
-                // queries until they were demoted whether or not the query named a symbol.
+                // Release notes name every symbol of the version. They match a task description better
+                // than the reference page, but they answer "what changed". Demote them for every query.
                 score *= 0.2;
             } else if is_story_page(docname) {
-                // Galleries, tutorials and user guides are written per story: many words, one
-                // symbol each. They beat the reference entry on term overlap and lose on answer.
+                // Galleries, tutorials and user guides have many words and one symbol each.
+                // They win on term overlap but lose on answer.
                 score *= 0.6;
             }
             hits.push(DocHit {
@@ -475,7 +451,7 @@ impl DocsIndex {
         let mut seen_pages = HashMap::new();
         let mut out = Vec::new();
         for h in hits {
-            // at most two hits per page so one huge page cannot crowd out the rest
+            // Allow two hits per page. One huge page then cannot crowd out the rest.
             let page = h.url.split('#').next().unwrap_or("").to_string();
             let c = seen_pages.entry(page).or_insert(0);
             if *c >= 2 {
@@ -490,7 +466,6 @@ impl DocsIndex {
         out
     }
 
-    /// idf of a query word in this index: a term every page mentions carries no evidence.
     fn idf_of(&self, term: &str) -> f64 {
         let n = self.docnames.len() as f64;
         Self::stem_hits(&self.terms, term)
@@ -499,9 +474,8 @@ impl DocsIndex {
             .unwrap_or(0.0)
     }
 
-    /// BM25 saturation with tf held at 1: a page twice as long scores half as much for the same
-    /// term overlap. Release notes and API hubs are huge and mention every symbol of the version,
-    /// so without this they answer every query a little and the right page not at all.
+    /// BM25 length normalisation with tf held at 1. Release notes and API hubs are huge and mention every
+    /// symbol of the version. Without this, they match every query a little and the right page not at all.
     fn len_norm(&self, d: usize) -> f64 {
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
@@ -524,9 +498,8 @@ impl DocsIndex {
     }
 }
 
-/// An API name with leading underscores folded away, component by component: Sphinx lists both
-/// `naive_greedy_modularity_communities` and its private `_naive_greedy_...` twin, and a query for
-/// the public one should not win on the private one because it happens to sort first.
+/// Remove the leading underscores from each name component. Sphinx lists a public name and its private
+/// twin (`_naive_greedy_...`). The private twin must not win by sort order.
 fn fold_name(name: &str) -> String {
     name.split('.')
         .map(|part| part.trim_start_matches('_'))
@@ -535,7 +508,6 @@ fn fold_name(name: &str) -> String {
         .to_lowercase()
 }
 
-/// Pages that answer "what changed" rather than "what is this API".
 fn is_changelog(docname: &str) -> bool {
     let p = docname.to_lowercase();
     ["release", "whatsnew", "changelog", "changes", "news"]
@@ -543,7 +515,6 @@ fn is_changelog(docname: &str) -> bool {
         .any(|t| p.contains(t))
 }
 
-/// Pages written as a narrative rather than as one symbol's reference entry.
 fn is_story_page(docname: &str) -> bool {
     let p = docname.to_lowercase();
     [
@@ -560,8 +531,6 @@ fn is_story_page(docname: &str) -> bool {
     .any(|t| p.contains(t))
 }
 
-/// Whether a name word and a query word are the same word abbreviated, in either direction:
-/// `hist`/`histogram`, `eig`/`eigenvalues`, `interp`/`interpolate`, `quad`/`quadrature`.
 fn is_abbreviation(word: &str, term: &str) -> bool {
     if word.len() < 3 || term.len() < 4 || word == term {
         return false;
@@ -569,8 +538,6 @@ fn is_abbreviation(word: &str, term: &str) -> bool {
     term.starts_with(word) || word.starts_with(term)
 }
 
-/// Lower-cased words of an API name: `JSONHandler` -> [json, handler],
-/// `send_file` -> [send, file], `getLogger` -> [get, logger].
 fn name_words(name: &str) -> Vec<String> {
     let mut out = Vec::new();
     for chunk in name.split(|c: char| c == '_' || !c.is_alphanumeric()) {
@@ -600,10 +567,6 @@ pub struct DocHit {
     pub score: f64,
 }
 
-// ------------------------------------------------------------ query parsing
-
-/// What a docs query asks for: an optional pinned version, plain search
-/// words, and dotted API names (`scipy.spatial.distance.minkowski`).
 #[derive(Debug, PartialEq)]
 pub struct DocsQuery {
     pub version: Option<String>,
@@ -677,8 +640,8 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
         }
         if low.contains('.') {
             let mut d = low.trim_start_matches('.').to_string();
-            // alias prefix -> import name: `np.prod` -> `numpy.prod`, `sklearn.x` stays.
-            // The import name is the first package name without a dash (scikit-learn -> sklearn).
+            // Replace an alias prefix with the import name (`np.prod` -> `numpy.prod`).
+            // The import name is the first package name without a dash.
             if let (Some((head, rest)), Some(import)) =
                 (d.split_once('.'), names.iter().find(|n| !n.contains('-')))
                 && is_name(head)
@@ -697,14 +660,13 @@ pub fn parse_query(query: &str, names: &[String]) -> DocsQuery {
         for part in low.split(|c: char| !c.is_alphanumeric() && c != '_') {
             if part.len() >= 2 && !DOC_STOP.contains(&part) {
                 terms.push(part.to_string());
-                // snake_case words also match their pieces in the term index
                 if part.contains('_') {
                     terms.extend(part.split('_').filter(|p| p.len() >= 3).map(str::to_string));
                 }
             }
         }
-        // A hyphen inside a name is one word, not two: "p-values" is `combine_pvalues`, and split
-        // into "p" and "values" it hijacked the query, because every API page says "values".
+        // Treat a hyphen inside a name as part of one word: `p-values` is `combine_pvalues`.
+        // Split into `p` and `values`, it hijacked the query because every API page says "values".
         let joined = low.replace('-', "");
         if low.contains('-') && joined.len() >= 4 && !DOC_STOP.contains(&joined.as_str()) {
             terms.push(joined);
@@ -730,8 +692,7 @@ fn looks_like_version(s: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// Doc-root templates for a version, in registry order. Templates with
-/// placeholders need a version; plain templates are the fallback.
+/// A template without a placeholder is the fallback for a query that pins no version.
 pub fn roots(templates: &[String], version: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for t in templates {
@@ -753,8 +714,6 @@ pub fn roots(templates: &[String], version: Option<&str>) -> Vec<String> {
     out.dedup();
     out
 }
-
-// ------------------------------------------------------------- index cache
 
 const CACHE_CAP: usize = 12;
 

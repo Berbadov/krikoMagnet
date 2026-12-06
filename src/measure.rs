@@ -317,7 +317,7 @@ fn section_length_cv(clean_md: &str) -> f64 {
         sections.push(cur as f64);
     }
     if sections.len() < 3 {
-        return 0.5; // neutral when page has <=2 sections (e.g., short guide/encyclopedia)
+        return 0.5; // neutral: too few sections to judge
     }
     let mu = sections.iter().sum::<f64>() / sections.len() as f64;
     if mu <= 1.0 {
@@ -555,7 +555,7 @@ pub fn aggregate_site(host: &str, pages: &[PageShape]) -> SiteShape {
     }
 }
 
-/// One-sided log-odds where higher values are strictly suspicious (duplication, affiliates, repetition).
+/// Penalise a high value (duplication, affiliates, repetition). The penalty is one-sided.
 fn upper_penalty_llr(x: f64, st: &FeatureStats, weight: f64) -> f64 {
     let sd = st.std.max(0.02);
     let excess = ((x - (st.mean + 0.5 * sd)) / sd).max(0.0);
@@ -566,7 +566,7 @@ fn upper_penalty_llr(x: f64, st: &FeatureStats, weight: f64) -> f64 {
     }
 }
 
-/// One-sided log-odds where higher values signal human/structural richness (burstiness, skeleton variance, section CV, yield, entropy).
+/// Penalise a low value (burstiness, skeleton variance, section CV, yield, entropy). The penalty is one-sided.
 fn lower_penalty_llr(x: f64, st: &FeatureStats, weight: f64) -> f64 {
     let sd = st.std.max(0.05);
     let deficit = (((st.mean - 0.5 * sd) - x) / sd).max(0.0);
@@ -584,7 +584,7 @@ pub fn estimate_site(
 ) -> PosteriorEstimate {
     let mut c = HashMap::new();
 
-    // Beta-Binomial log-odds for polite access & extractability (bounded so volume doesn't mask slop)
+    // Beta-Binomial log-odds for access and extractability. The bounds stop page volume from masking slop.
     let ok_n = shape.access_rate * shape.pages_sampled as f64;
     let fail_n = (1.0 - shape.access_rate) * shape.pages_sampled as f64;
     let access_llr = (ok_n.min(3.0) * 0.7 - fail_n * 2.5).clamp(-4.0, 2.0);
@@ -632,7 +632,8 @@ pub fn estimate_site(
         upper_penalty_llr(shape.median_link_density, &baseline.link_density, 1.1),
     );
 
-    // Couple affiliate penalty probabilistically with structural slop signals: genuine review publishers with high burstiness/skeleton variance and low duplication shouldn't be heavily penalized for deal boxes.
+    // Scale the affiliate penalty by the probability of a slop shape. A genuine review publisher has high burstiness,
+    // high skeleton variance and low duplication, so deal boxes must not give it a heavy penalty.
     let raw_aff = upper_penalty_llr(shape.median_affiliate_ratio, &baseline.affiliate_ratio, 1.6);
     let aff_llr = if raw_aff < 0.0 {
         let slop_shape_prob = sigmoid(-1.5 * (b_llr + s_llr + dup_llr));
@@ -655,7 +656,6 @@ pub fn estimate_site(
     let log_odds = prior_log_odds + evidence;
     let p_golden = sigmoid(log_odds);
 
-    // Uncertainty interval shrinks as O(1/sqrt(n)) with sampled pages
     let se = 1.35 / (shape.pages_sampled.max(1) as f64).sqrt();
     let p_low = sigmoid(log_odds - 1.64 * se);
     let p_high = sigmoid(log_odds + 1.64 * se);
@@ -893,7 +893,7 @@ mod tests {
     fn separates_golden_shape_from_programmatic_ai_slop() {
         let baseline = GoldenBaseline::default();
 
-        // Real-style varied hardware review + technical spec table + varied sentence burstiness
+        // Golden fixture: a varied hardware review with a spec table and bursty sentences.
         let golden_p1 = r#"<html><body><article><h1>LG C1 OLED 5000-Hour Lab Report</h1>
             <p>Burn-in happened slower than expected. After running CNN at 200 nits for 5,000 continuous hours across four calibration checkpoints, our colorimeter still measured delta-E under 1.8 on primary swatches, though subpixel wear became measurable on static red tickers.</p>
             <table><tr><th>Metric</th><th>0h</th><th>5000h</th></tr><tr><td>Peak nit</td><td>742</td><td>719</td></tr></table>
@@ -917,7 +917,7 @@ mod tests {
         );
         let g_est = estimate_site(&g_shape, &baseline, -0.5);
 
-        // Programmatic AI slop: identical 2-sentence template + repeated boilerplate FAQ + affiliate links
+        // Slop fixture: a repeated two-sentence template, a boilerplate FAQ and affiliate links.
         let mk_slop = |product: &str| {
             format!(
                 r#"<html><body><article><h1>Best {product} Buying Guide 2026</h1>

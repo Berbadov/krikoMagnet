@@ -28,15 +28,12 @@ use crate::text::{ranker_query, sha16, unslug};
 pub const QUERY_TTL_S: f64 = 6.0 * 3600.0;
 pub const CONTENT_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
 
-/// Bump when routing changes what a query returns, so cached results from before are not served.
+/// Increase when routing changes what a query returns. Old cached results then expire.
 const QUERY_CACHE_GEN: u32 = 5;
 
-/// Identity of the binary answering the query: its size and modification time.
-///
-/// The cache outlives the build, so without this a rebuilt engine keeps serving the answers of the
-/// previous one. That is not a theoretical problem: it silently made two rounds of ranking work
-/// measure the old code. Bumping `QUERY_CACHE_GEN` by hand covers deliberate routing changes; this
-/// covers everything else.
+/// Identity of the binary that answers the query: its size and modification time.
+/// The cache outlives the build. Without this, a rebuilt engine serves the answers of the previous build.
+/// `QUERY_CACHE_GEN` covers deliberate routing changes. This covers everything else.
 fn build_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -661,8 +658,8 @@ impl Searcher {
         }
 
         if signals.fault && fetch_pages {
-            // Ranking runs on titles and snippets, before any page is read. Once the
-            // pages are here, the ones that actually say what goes wrong belong first.
+            // Ranking runs on titles and snippets, before any page is read.
+            // Put the pages that state a fault first.
             results.sort_by_key(|r| !says_whats_wrong(r));
         }
         let verdict = assess(query, &results, fetch_pages);
@@ -733,7 +730,6 @@ impl Searcher {
         self.fetch_page_clipped(raw_url, 8000).await
     }
 
-    /// Like `fetch_one_page`, returning up to `max_chars` of extracted text.
     pub async fn fetch_page_clipped(&self, raw_url: &str, max_chars: usize) -> Value {
         let res = self.fetcher.get(raw_url, GetOpts::default()).await;
         if res.robots_skipped {
@@ -932,9 +928,9 @@ async fn fetch_many(
                 .get(
                     &u,
                     GetOpts {
-                        // A page that has not answered in 10 s is not going to make a better
-                        // result, and three retries would hold every other result behind it.
-                        // Discovery keeps the longer default; there the fetch is the only source.
+                        // A page that has not answered in 10 s will not improve the result.
+                        // Three retries would hold every other result behind it.
+                        // Discovery keeps the longer default because the fetch is its only source.
                         timeout_s: 10.0,
                         retries: 1,
                         ..GetOpts::default()

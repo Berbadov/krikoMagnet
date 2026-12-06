@@ -322,7 +322,7 @@ impl SiteIndex {
             return HashMap::new();
         }
 
-        // Build per-concept synonym OR clauses so aliases match cleanly instead of AND-forcing all languages at once.
+        // OR the synonyms of each concept. An AND across every alias would require a page to match all languages.
         let mut concept_clauses: Vec<String> = Vec::with_capacity(concepts.len());
         let mut model_terms: Vec<String> = Vec::new();
         for c in &concepts {
@@ -899,7 +899,6 @@ mod tests {
         assert_eq!(idx.replace_site("fixture", vec![], true).unwrap(), 0);
         assert_eq!(idx.site_pages("fixture"), 1);
 
-        // Verify concept-CNF synonym groups match exact English docs across multiple sites
         let ca_rows = vec![IndexRow {
             url: "https://www.consumeraffairs.com/homeowners/samsung_refrigerator.html".into(),
             title: "Samsung Refrigerator Problems".into(),

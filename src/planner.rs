@@ -49,15 +49,14 @@ pub struct Site {
     pub index_max_age_days: Option<u64>,
     pub index_max_children: Option<usize>,
     pub methods: Vec<Method>,
-    /// Documentation sites: the package this site documents (`scipy`). A query
-    /// naming it (`scipy`, `scipy==1.9.2`) routes here regardless of topic.
+    /// The package that this documentation site documents (`scipy`).
+    /// A query that names it routes here regardless of topic.
     pub library: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
 }
 
 impl Site {
-    /// Package names (library + aliases) this documentation site answers for.
     pub fn library_names(&self) -> Vec<String> {
         self.library
             .iter()
@@ -67,7 +66,6 @@ impl Site {
     }
 }
 
-/// Library names a query mentions, bare or pinned (`scipy`, `scipy==1.9.2`).
 pub fn query_libraries(query: &str) -> Vec<String> {
     query
         .split_whitespace()
@@ -603,7 +601,6 @@ pub fn plan_sites(
             continue;
         }
         if site.library.is_some() {
-            // documentation sites are chosen only by naming their package
             if site.library_names().iter().any(|n| libs.contains(n)) {
                 scored.push((10_000.0 + site.priority.unwrap_or(0.0), site));
                 lib_routed = true;
@@ -658,14 +655,14 @@ pub fn plan_sites(
     }
 
     if lib_routed {
-        // a query naming a documented package is a docs/code query: keep the docs
-        // plus code-capable sites (Stack Overflow), not encyclopedia/paper sources
+        // Keep docs sites and code sites such as Stack Overflow.
+        // Encyclopedia and paper sources only add noise.
         scored.retain(|(_, s)| s.library.is_some() || s.topics.iter().any(|t| t == "code"));
     }
 
-    // "anker a1652 problems" is a question about a thing that exists in a shop and
-    // fails in a home. Scholarly and code sources answer a different question, and
-    // their pages outranked the real ones on words alone: do not plan them.
+    // `anker a1652 problems` asks about a thing that exists in a shop and fails in a home.
+    // Scholarly and code sources answer a different question, and their pages outranked the real ones
+    // on words alone. Do not plan them.
     let names_a_product = terms
         .iter()
         .any(|t| is_model_token(t) || crate::discover::BRAND_TERMS.contains(&t.as_str()));
@@ -691,7 +688,7 @@ pub fn plan_sites(
         .map(|(_, s)| s.clone())
         .collect();
     let sites = selected.iter().map(|s| s.id.clone()).collect();
-    let _ = Regex::new(""); // keep consistent imports clean if needed
+    let _ = Regex::new("");
     Plan {
         language,
         topics: topics_vec,

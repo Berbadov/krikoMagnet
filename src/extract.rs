@@ -88,7 +88,6 @@ fn accept_prose_snippet(s: &str) -> Option<String> {
     if low.starts_with("http://") || low.starts_with("https://") {
         return None;
     }
-    // Must contain sentence punctuation or substantial multi-word length
     if sentence_count(&cleaned) == 0 && words < 14 {
         return None;
     }
@@ -113,7 +112,7 @@ fn push_unique_prose(cleaned: String, seen: &mut HashSet<String>, out: &mut Vec<
     }) {
         return;
     }
-    // Check 4-word overlap so overlapping JSON summary/blurb/meta strings don't inflate trigram_repeat.
+    // Check the 4-word overlap. Overlapping JSON summary, blurb and meta strings would inflate `trigram_repeat`.
     let words: Vec<&str> = key.split_whitespace().collect();
     if words.len() >= 8 {
         let cur_grams: HashSet<(&str, &str, &str, &str)> =
@@ -182,7 +181,7 @@ fn extract_from_json_blob(blob: &str, seen: &mut HashSet<String>, out: &mut Vec<
     }
 }
 
-/// Rescues real prose from JSON-LD and SSR hydrated component props (e.g., Next.js/Nuxt/Vue attrs).
+/// Recover prose from JSON-LD and SSR hydrated component props (Next.js, Nuxt, Vue).
 fn extract_structured_prose(doc: &Html) -> String {
     let mut seen = HashSet::new();
     let mut chunks = Vec::new();
@@ -198,7 +197,7 @@ fn extract_structured_prose(doc: &Html) -> String {
         }
     }
 
-    // Hydrated SSR component props in HTML attributes (scraper already decodes &quot; -> ").
+    // `scraper` already decodes `&quot;` in attribute values.
     if let Ok(all_sel) = Selector::parse("*") {
         for el in doc.select(&all_sel) {
             for (_name, attr_val) in el.value().attrs() {
@@ -209,7 +208,6 @@ fn extract_structured_prose(doc: &Html) -> String {
         }
     }
 
-    // Fallback scan across inline scripts only if JSON-LD + attributes produced little prose.
     if chunks.iter().map(|s| s.len()).sum::<usize>() < SOFT_MIN_CHARS
         && let Ok(script_sel) = Selector::parse("script:not([src])")
     {
@@ -261,7 +259,6 @@ pub fn extract_text(html: &str, url: Option<&str>, min_chars: usize) -> String {
         }
     }
 
-    // Fallback: visible text from main/article/body via HTML5 parser, skipping chrome & scripts.
     let doc = Html::parse_document(html);
     let body_sel = Selector::parse("main, article, body").ok();
     let mut fallback = String::new();
@@ -408,7 +405,7 @@ mod tests {
             classify_fetch(Some(200), "200", wall.len(), wall),
             "soft-block"
         );
-        // Long real article mentioning "browser settings" should remain success.
+        // A long real article that mentions `browser settings` stays a success.
         let long_doc = format!(
             "{} Understanding browser settings helps users inspect developer tools, performance timelines, and cache headers during routine debugging sessions.",
             "Modern web engineering covers responsive layouts, semantic HTML, accessible keyboard navigation, and server rendering optimizations. ".repeat(15)

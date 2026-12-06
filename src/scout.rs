@@ -16,7 +16,6 @@ use crate::measure::{
 };
 use crate::planner::{Registry, detect_language, load_registry};
 
-/// Persistent Bayesian runtime trust & site calibration store (`data/sources.sqlite`).
 pub struct SourceTrustStore {
     conn: Mutex<Connection>,
 }
@@ -92,7 +91,6 @@ impl SourceTrustStore {
         );
     }
 
-    /// Conjugate Beta-Binomial update from a runtime fetch verdict ("success", "hard-block", "soft-block", "robots-denied").
     pub fn record_fetch_verdict(&self, host_or_url: &str, verdict: &str) {
         let host = base_domain(host_or_url);
         if host.is_empty() {
@@ -292,7 +290,7 @@ fn is_candidate_content_url(raw: &str, domain: &str) -> bool {
     true
 }
 
-/// Picks `limit` evenly spaced URLs across candidates so site shape reflects real site-wide diversity.
+/// Evenly spaced picks make the sample reflect the diversity of the whole site.
 pub fn select_diverse_sample(urls: &[String], limit: usize) -> Vec<String> {
     if urls.is_empty() || limit == 0 {
         return Vec::new();
@@ -401,7 +399,7 @@ pub async fn scout_domain(
     let domain = base_domain(&initial_host);
     let mut origin = format!("https://{initial_host}");
 
-    // 1. Fetch homepage politely (also resolves canonical host such as bare -> www. redirects)
+    // The homepage fetch resolves the canonical host (a bare domain redirects to www).
     let home = fetcher.get(&format!("{origin}/"), GetOpts::default()).await;
     if home.robots_skipped {
         let rep = rejected_report(&initial_host, domain, "robots.txt disallows root".into());
@@ -446,7 +444,6 @@ pub async fn scout_domain(
         return maybe_persist_registry(rep, reg, promote_path);
     }
 
-    // 2. Discover public, robots-allowed discovery surfaces (sitemaps, RSS/Atom, WP REST)
     let pol = fetcher.robots_policy(&format!("{origin}/")).await;
     let mut sitemap_candidates = extract_sitemap_directives(&pol.body);
     for fallback_sm in ["/sitemap.xml", "/sitemap_index.xml"] {
@@ -535,7 +532,6 @@ pub async fn scout_domain(
         }
     }
 
-    // Fallback to RSS/Atom feeds linked in homepage HTML
     if urls.is_empty() && home.ok() {
         let doc = Html::parse_document(&home.text);
         let mut feed_urls = Vec::new();
@@ -579,7 +575,6 @@ pub async fn scout_domain(
         }
     }
 
-    // Documented WordPress REST API fallback
     if urls.is_empty() {
         let wp_url = format!("{origin}/wp-json/wp/v2/posts?per_page=12");
         if pol.allowed(&wp_url) {

@@ -56,12 +56,8 @@ fn concepts(query: &str) -> Vec<Concept> {
     out
 }
 
-/// The words in the query that name *which* product: model codes (`c1`, `a1652`),
-/// bare numbers (`18`), known brands, and the query's leading word, which is how a
-/// reader names the thing before saying anything about it (`dyson v12 stops on
-/// max`). Everything else in a question is description, so it must not be
-/// required of a page: a query with four extra words would otherwise demand a page
-/// that repeats all four.
+/// Query words that name the product: model codes (`c1`), bare numbers, brands and the leading word.
+/// A page must contain all of them. The other words only describe the product, so a page need not repeat them.
 pub fn identity_terms(query: &str) -> Vec<String> {
     let generic = generic_set();
     let terms: Vec<String> = query_terms(query, false)
@@ -77,8 +73,7 @@ pub fn identity_terms(query: &str) -> Vec<String> {
             || (t.len() <= 4 && t.bytes().all(|b| b.is_ascii_digit()))
             || BRAND_TERMS.contains(&t.as_str())
             || Some(t) == lead;
-        // Whole words, not stems: stemming turns `anker` into `ank`, which would
-        // make a page about Ankara name the Anker power bank in the query.
+        // Match whole words. The stem of `anker` is `ank`, and a page about Ankara would then name the Anker power bank.
         if names_a_product && !out.contains(t) {
             out.push(t.clone());
         }
@@ -125,26 +120,9 @@ pub(crate) fn says_whats_wrong(r: &Value) -> bool {
     ))
 }
 
-/// Scores whether a result list answers the query well enough to skip a paid fallback.
-///
-/// Query concepts are the query terms minus stopwords and generic intent words (review, recall,
-/// inceleme, ...), stemmed, each with its TR/EN product aliases. Identity concepts are brands,
-/// model codes (`c1`, `f28`, `1000xm5`) and bare numbers (`iphone 18`).
-///
-/// A result is usable when it was fetched with HTTP 200 and >= 300 extracted chars (any result
-/// when `fetch=false`). For each usable result, `identity` holds when every identity concept is
-/// in its URL, title, snippet or first 500 extracted chars, and `coverage` is the share of all
-/// concepts found in those fields plus the first 4000 extracted chars. A result matches when
-/// identity holds and coverage >= `MIN_COVERAGE`.
-///
-/// `confidence = best_coverage * min(1, (matches + 1) / 3)` over identity-matching results, so
-/// one full match scores 0.67 and two or more score their coverage. The response is
-/// `sufficient` when at least one result matches.
-///
-/// When the query asks what goes wrong (`problem`, `fault`, `recall`, `sorun`, ...), a match
-/// must also state a fault. A product hub, a spec sheet or a shop page that names the product
-/// but never says what fails is not an answer to that question, so it neither counts nor
-/// makes the response sufficient.
+/// Scores whether a result list answers the query well enough to skip the paid fallback.
+/// For a fault query (`problem`, `recall`, `sorun`), a match must state a fault.
+/// A hub page, a spec sheet or a shop page names the product but does not answer the question.
 pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
     let concepts = concepts(query);
     let want_fault = fault_intent(query);
@@ -236,7 +214,6 @@ mod tests {
 
     #[test]
     fn descriptive_words_are_not_required_of_a_page() {
-        // The reader names the product, then says what happened to it.
         assert_eq!(
             identity_terms("dyson v12 stops on max"),
             vec!["dyson".to_string(), "v12".to_string()]

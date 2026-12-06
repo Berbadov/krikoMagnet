@@ -2,7 +2,7 @@
 #   flyctl deploy --local-only          # builds the local Docker image, pushes it
 #   flyctl volumes create magnet_data --size 5 --region fra --app kriko-magnet
 #   flyctl secrets set MAGNET_API_TOKEN=... MAGNET_ADMIN_TOKEN=... --app kriko-magnet
-# Then upload the index and Tranco list into the volume once (see README):
+# Then upload the index and Tranco list into the volume once:
 #   tar -czf - -C <dir-with-data> site_index.sqlite tranco_top100k.txt \
 #     | flyctl ssh console -C 'tar -xzf - -C /app/data' --app kriko-magnet
 # Point the Kriko gateway at https://kriko-magnet.fly.dev with KRIKO_MAGNET_URL,

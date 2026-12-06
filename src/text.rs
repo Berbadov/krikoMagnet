@@ -40,15 +40,12 @@ const PRODUCT_GROUPS: &[&[&str]] = &[
     &["drain", "tahliye", "bosaltma"],
 ];
 
-/// Words that mark a page as saying *what goes wrong*, folded to ASCII, across the
-/// languages Kriko's evidence actually comes in. A page about a product hub, a
-/// price listing or a spec sheet carries none of these, which is what separates
-/// "we found the thing" from "we found what is wrong with it".
+/// Words that mark a page as stating a fault. They are folded to ASCII.
+/// A product hub, a price listing or a spec sheet carries none of them.
 ///
-/// Deliberately absent: `problem`, `issue`, `error`, `fail`. In academic and
-/// software text those words introduce questions and stack traces rather than
-/// faults in a product, and including them made a paper titled "a problem about
-/// infinite Galois extensions" pass as a fault report for a Bosch appliance.
+/// `problem`, `issue`, `error` and `fail` are absent on purpose. In academic and software text they
+/// introduce questions and stack traces, not product faults. A paper titled "a problem about
+/// infinite Galois extensions" passed as a fault report for a Bosch appliance.
 pub const FAULT_STEMS: &[&str] = &[
     "fault",
     "faulty",
@@ -86,9 +83,8 @@ pub const FAULT_STEMS: &[&str] = &[
     "durmuyor",
 ];
 
-/// Words that ask what goes wrong. These mark the *question*, not the page: a
-/// reader asking "bosch problems" wants a fault, while a page merely saying
-/// "problem" may be a maths paper.
+/// Words that mark the query as asking about a fault. Do not use them to judge a page:
+/// a maths paper can say "problem".
 pub const FAULT_INTENT_WORDS: &[&str] = &[
     "problem",
     "problems",
@@ -117,8 +113,8 @@ pub const FAULT_INTENT_WORDS: &[&str] = &[
     "tamir",
 ];
 
-/// Failure statements that only exist as phrases; folding turns the apostrophes
-/// into spaces, so `won't` is written `won t` here.
+/// Failure statements that exist only as phrases. Folding turns an apostrophe into a space,
+/// so `won't` is `won t` here.
 pub const FAULT_PHRASES: &[&str] = &[
     "not working",
     "not work",
@@ -139,10 +135,10 @@ fn fault_stems() -> &'static HashSet<&'static str> {
     SET.get_or_init(|| FAULT_STEMS.iter().copied().collect())
 }
 
-/// A word list is written in plain dictionary form, while a page says `defective`,
-/// `arizasi` or `calismiyor`, whose stems are `defect`, `ariza` and `calism`. So a
-/// token matches when either its folded form or its stem is in the list, or when
-/// its stem begins with a listed word of five letters or more.
+/// Word lists hold dictionary forms. A page says `defective`, `arizasi` or `calismiyor`,
+/// with the stems `defect`, `ariza` and `calism`.
+/// A token matches when its folded form or its stem is listed, or when its stem begins with a
+/// listed word of five letters or more.
 fn is_listed(token: &str, words: &HashSet<&str>) -> bool {
     let raw = fold(token);
     if words.contains(raw.as_str()) {
@@ -155,9 +151,7 @@ fn is_listed(token: &str, words: &HashSet<&str>) -> bool {
             .any(|w| w.len() >= 5 && (stem.starts_with(w) || raw.starts_with(w)))
 }
 
-/// True when the text states a fault, a defect, a recall or a repair.
-///
-/// Phrases are matched on the folded text because they span tokens.
+/// Match phrases on the folded text because they span tokens.
 pub fn fault_signal(text: &str) -> bool {
     let stems = fault_stems();
     if tokenize(text).iter().any(|t| is_listed(t, stems)) {
@@ -171,7 +165,6 @@ pub fn fault_signal(text: &str) -> bool {
     FAULT_PHRASES.iter().any(|p| collapsed.contains(p))
 }
 
-/// True when the query asks what is wrong rather than what is for sale.
 pub fn fault_intent(query: &str) -> bool {
     let intent: HashSet<&str> = FAULT_INTENT_WORDS.iter().copied().collect();
     let stems = fault_stems();

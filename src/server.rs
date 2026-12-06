@@ -182,7 +182,7 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 struct HttpFetchReq {
     url: String,
-    /// Extracted characters to return (default 8000, at most 100000).
+    /// Characters to return. Default 8000, maximum 100000.
     max_chars: Option<usize>,
 }
 
@@ -324,9 +324,8 @@ async fn search(State(st): State<Arc<AppState>>, Json(req): Json<HttpSearchReq>)
     resp
 }
 
-/// Polite single-page fetch + extraction (same as `magnet fetch` / `magnet_fetch`):
-/// robots.txt, per-host delay, fetch cache. Lets agents read a page they found
-/// elsewhere (e.g. a local title index) through Magnet's fetcher.
+/// Lets an agent read a page it found elsewhere through the polite fetcher.
+/// The fetcher obeys robots.txt, the per-host delay and the cache.
 async fn fetch(State(st): State<Arc<AppState>>, Json(req): Json<HttpFetchReq>) -> Response {
     let url = req.url.trim().to_string();
     let parsed = url::Url::parse(&url);

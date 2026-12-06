@@ -1,7 +1,7 @@
 """SWE-bench Lite predictions with Granite 4.2 + Magnet (Agentless-style pipeline).
 
 Meant to be run by you on a GPU box; it only *produces* predictions.jsonl.
-Scoring is done by the official SWE-bench Docker harness (see README.md).
+Scoring is done by the official SWE-bench Docker harness.
 
 Per instance:
   1. checkout     bare mirror per repo, worktree at base_commit
