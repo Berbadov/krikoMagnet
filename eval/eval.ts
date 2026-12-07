@@ -80,6 +80,8 @@ const DEEPSEEK_URL = "https://api.deepseek.com/v1/tools/search";
 const LINKUP_URL = "https://api.linkup.so/v1/search";
 const DEEPSEEK_COST = 0.75 / 1000;
 const LINKUP_COST = 0.005;
+const BRAVE_COST = 0.005;
+const BRAVE_URL = "https://api.search.brave.com/res/v1/web/search";
 
 const OPEN_DOMAIN_QUERIES = [
   "kolmogorov complexity",
@@ -510,12 +512,32 @@ async function postJsonWithRetry(url: string, headers: Record<string, string>, b
   return { data: null, error: lastErr };
 }
 
-async function runPaidProvider(provider: "deepseek" | "linkup", queries: QueryRow[], k: number): Promise<EvalRow[]> {
-  const envKey = provider === "deepseek" ? "DEEPSEEK_API_KEY" : "LINKUP_API_KEY";
+async function getBrave(query: string, language: string | undefined, k: number, key: string) {
+  const params = new URLSearchParams({ q: query, count: String(Math.max(k, 5)), extra_snippets: "true" });
+  if (language === "tr" || language === "en") params.set("search_lang", language);
+  let lastErr = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = await fetch(`${BRAVE_URL}?${params}`, {
+        headers: { "X-Subscription-Token": key, Accept: "application/json" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (resp.ok) return { data: await resp.json(), error: undefined };
+      lastErr = `HTTP ${resp.status}`;
+    } catch (e: any) {
+      lastErr = String(e?.message ?? e).slice(0, 200);
+    }
+    await Bun.sleep(1500 * (attempt + 1));
+  }
+  return { data: null, error: lastErr };
+}
+
+async function runPaidProvider(provider: "deepseek" | "linkup" | "brave", queries: QueryRow[], k: number): Promise<EvalRow[]> {
+  const envKey = provider === "deepseek" ? "DEEPSEEK_API_KEY" : provider === "brave" ? "BRAVE_SEARCH_API_KEY" : "LINKUP_API_KEY";
   const key = process.env[envKey];
   if (!key) throw new Error(`${envKey} is not set`);
   const endpoint = provider === "deepseek" ? DEEPSEEK_URL : LINKUP_URL;
-  const cost = provider === "deepseek" ? DEEPSEEK_COST : LINKUP_COST;
+  const cost = provider === "deepseek" ? DEEPSEEK_COST : provider === "brave" ? BRAVE_COST : LINKUP_COST;
 
   const rows: EvalRow[] = [];
   for (let i = 0; i < queries.length; i++) {
@@ -525,14 +547,18 @@ async function runPaidProvider(provider: "deepseek" | "linkup", queries: QueryRo
         ? { query: q.query, count: k, need_content: true }
         : { q: q.query, depth: "standard", outputType: "searchResults" };
     const t0 = performance.now();
-    const { data, error } = await postJsonWithRetry(
-      endpoint,
-      { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body,
-      120_000,
-    );
+    const { data, error } = provider === "brave"
+      ? await getBrave(q.query, q.language, k, key)
+      : await postJsonWithRetry(
+          endpoint,
+          { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+          body,
+          120_000,
+        );
     const ms = performance.now() - t0;
-    const rawResults: any[] = Array.isArray(data?.results) ? data.results : Array.isArray(data) ? data : [];
+    const rawResults: any[] = Array.isArray(data?.web?.results)
+      ? data.web.results.map((r: any) => ({ url: r.url, content: [r.description, ...(r.extra_snippets ?? [])].join(" ") }))
+      : Array.isArray(data?.results) ? data.results : Array.isArray(data) ? data : [];
     const urls = rawResults.map((r) => String(r.url ?? ""));
     const scored = scoreResults(q, urls, k);
     const lens = rawResults.map((r) => String(r.content ?? r.snippet ?? "").length).filter((n) => n > 0);
@@ -801,11 +827,11 @@ async function main() {
   const indexPath = opts["no-index"] ? null : String(opts.index ?? join(ROOT, "data", "site_index.sqlite"));
 
   if (providersOpt) {
-    const providers = providersOpt === "all" ? ["magnet", "deepseek", "linkup"] : providersOpt.split(",").map((s) => s.trim()).filter(Boolean);
+    const providers = providersOpt === "all" ? ["magnet", "deepseek", "linkup", "brave"] : providersOpt.split(",").map((s) => s.trim()).filter(Boolean);
     const budgetMs = Number(opts["budget-ms"] ?? 15_000);
     console.log(`${queries.length} queries, top-${k}, providers=${providers.join(",")}, budget=${budgetMs}ms`);
     if (opts["dry-run"]) {
-      const est = queries.length * ((providers.includes("deepseek") ? DEEPSEEK_COST : 0) + (providers.includes("linkup") ? LINKUP_COST : 0));
+      const est = queries.length * ((providers.includes("deepseek") ? DEEPSEEK_COST : 0) + (providers.includes("linkup") ? LINKUP_COST : 0) + (providers.includes("brave") ? BRAVE_COST : 0));
       console.log(`estimated spend: $${est.toFixed(2)} (no requests sent)`);
       return;
     }
@@ -829,6 +855,7 @@ async function main() {
     }
     if (providers.includes("deepseek")) allRows.deepseek = await runPaidProvider("deepseek", queries, k);
     if (providers.includes("linkup")) allRows.linkup = await runPaidProvider("linkup", queries, k);
+    if (providers.includes("brave")) allRows.brave = await runPaidProvider("brave", queries, k);
 
     const orderedKeys = [
       ...(providers.includes("magnet") ? ["magnet", "magnet_warm_fetch", "magnet_warm_cache"] : []),
