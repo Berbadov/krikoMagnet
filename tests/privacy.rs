@@ -283,6 +283,9 @@ async fn learned_data_and_hints_stay_anonymous_end_to_end() {
                 bad.push(format!("{needle} found in {}", f.display()));
             }
         }
+    }
+    // Check SQLite schema in a second pass because opening a database removes its WAL sidecars.
+    for f in &files {
         if f.extension().is_some_and(|e| e == "sqlite") {
             bad.extend(identifying_names(f));
         }
