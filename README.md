@@ -28,13 +28,14 @@ Kriko Magnet is the product-knowledge service of the Kriko browser extension. It
 
 ## Run
 
-Run all commands from the repo root. The program reads `registry.yaml` and writes its databases to `data/` in the current folder.
+Run all commands from the repo root. The program reads `registry.yaml` and writes its databases to `data/` in the current folder. `magnet know` reads `registry.knowledge.yaml` and writes its index to `data/knowledge_index.sqlite`.
 
 ### Commands
 
 | Command | Action |
 |---|---|
-| `magnet search <query> [-k 5] [--no-fetch]` | Search. Print the result as JSON. |
+| `magnet search <query> [-k 5] [--no-fetch]` | Search the consumer registry. Print the result as JSON. |
+| `magnet know <query> [-k 5] [--no-fetch]` | Search the knowledge registry. Print the result as JSON. |
 | `magnet fetch <url>` | Fetch one page. Print the extracted text as JSON. |
 | `magnet serve [--host H] [--port P] [--budget-ms MS] [--refresh-mins N]` | Start the HTTP server. |
 | `magnet mcp [--budget-ms 15000]` | Start the MCP server on stdio. |
@@ -90,6 +91,7 @@ curl -X POST http://127.0.0.1:8000/search \
 | Tool | Arguments |
 |---|---|
 | `magnet_search` | `query` (required), `k` (1 to 10, default 5), `lang` (`en` or `tr`), `fetch`, `include_text`, `prefer_domains`, `avoid_domains` |
+| `magnet_knowledge_search` | Same arguments as `magnet_search`. Searches the knowledge registry. |
 | `magnet_fetch` | `url` (required), `max_chars` (default 8000, maximum 40000) |
 | `magnet_health` | `probe` |
 
@@ -115,6 +117,8 @@ curl -X POST http://127.0.0.1:8000/search \
 | `MAGNET_LEARN_HALF_LIFE_DAYS` | `90` | Half-life of learned counts. |
 | `MAGNET_LEARN_RANKING` | `on` | `off`, `0`, `false` or `no` turns off learned ranking. |
 | `MAGNET_LEARN_SCOUT_MIN_USEFUL` | `10` | Useful count that adds an unknown domain to the scout queue. |
+| `MAGNET_KNOWLEDGE_REGISTRY` | `registry.knowledge.yaml` | Registry file for `magnet know` and `magnet_knowledge_search`. |
+| `MAGNET_KNOWLEDGE_INDEX` | `data/knowledge_index.sqlite` | Site index database for the knowledge registry. |
 
 Magnet learns about products and sources. It does not store data about people. Read [PRIVACY.md](PRIVACY.md).
 
@@ -133,7 +137,7 @@ Magnet learns about products and sources. It does not store data about people. R
    bun run eval
    ```
 
-   Use `bun run eval:fresh` to delete the evaluation caches first.
+   Use `bun run eval:fresh` to delete the evaluation caches first. Run `bun run eval:knowledge` to test the knowledge registry.
 
 ## Release build (manual)
 
@@ -189,5 +193,6 @@ The image runs as user ID 10001. It keeps all state in the `/app/data` volume. I
 |---|---|
 | `src/` | Rust source of the `magnet` program. |
 | `tests/` | Integration test `privacy.rs`. |
-| `eval/` | Evaluation script `eval.ts`. Query file `queries.jsonl`. Relevance file `open_qrels.jsonl`. |
+| `eval/` | Evaluation script `eval.ts`. Query files `queries.jsonl` and `knowledge_queries.jsonl`. Relevance file `open_qrels.jsonl`. |
 | `agent/` | Python prototype that pairs a small language model with Magnet. Includes benchmark scripts and `setup.sh`. |
+| `registry.knowledge.yaml` | Knowledge-work sites for `magnet know` and `magnet_knowledge_search`. |

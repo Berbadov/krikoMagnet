@@ -1,0 +1,222 @@
+# Kriko Magnet knowledge-work registry.
+#
+# Professional / knowledge-work counterpart of registry.yaml: the same
+# engine-free pipeline (plan -> discover -> rank -> polite fetch -> extract)
+# pointed at reference, scholarly, standards and Q&A sources instead of
+# consumer sites. Checked on 2026-12-02 with the honest user agent
+# "KrikoMagnet/0.2 (+https://kriko.cc/bot)": a method is listed only if
+# robots.txt allows it. Sources whose robots.txt forbids the needed path (or
+# that Magnet treats as deny-all) are in `skipped` with the reason.
+version: 1
+
+sites:
+  # --- general reference -------------------------------------------------
+  - id: wikipedia
+    name: Wikipedia (English)
+    domain: en.wikipedia.org
+    topics: [general, science, medicine, law, finance, engineering, standards]
+    language: en
+    region: global
+    priority: 40
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: https://api.wikimedia.org/core/v1/wikipedia/en/search/page?q={query}&limit=10
+        items_path: pages
+        title: title
+        snippet: excerpt
+        url_field: key
+        url_template: https://en.wikipedia.org/wiki/{value}
+        probes: 1
+        max_results: 10
+    notes: "api.wikimedia.org is the robots-allowed gateway; /w/api.php and /api/rest_v1 are Disallow."
+
+  - id: wikipedia-tr
+    name: Vikipedi
+    domain: tr.wikipedia.org
+    topics: [general, science, medicine, law, finance, engineering, standards]
+    language: tr
+    region: tr
+    priority: 40
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: https://api.wikimedia.org/core/v1/wikipedia/tr/search/page?q={query}&limit=10
+        items_path: pages
+        title: title
+        snippet: excerpt
+        url_field: key
+        url_template: https://tr.wikipedia.org/wiki/{value}
+        probes: 1
+        max_results: 10
+    notes: "Turkish sister of the wikipedia entry, same allowed gateway."
+
+  # --- scholarly ----------------------------------------------------------
+  - id: crossref
+    name: Crossref
+    domain: api.crossref.org
+    topics: [science, medicine]
+    language: en
+    region: global
+    priority: 30
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: "https://api.crossref.org/works?query={query}&rows=10&select=title,URL,abstract,container-title"
+        items_path: message.items
+        title: title
+        snippet: abstract
+        url_field: URL
+        probes: 2
+        max_results: 10
+    notes: "Scholarly metadata API; results link to the DOI landing page. Titles arrive as a one-element list."
+
+  - id: europepmc
+    name: Europe PMC (PubMed corpus)
+    domain: www.ebi.ac.uk
+    topics: [medicine, science]
+    language: en
+    region: global
+    priority: 35
+    timeout_s: 10
+    methods:
+      - type: json_search
+        url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={query}+AND+SRC:%22MED%22&format=json&pageSize=10&resultType=core"
+        items_path: resultList.result
+        title: title
+        snippet: abstractText
+        url_field: pmid
+        url_template: https://pubmed.ncbi.nlm.nih.gov/{value}/
+        probes: 1
+        max_results: 10
+    notes: "www.ebi.ac.uk/robots.txt allows /europepmc/webservices/rest/; restricted to SRC:MED so every hit has a pmid and a stable PubMed article URL (article pages are robots-allowed). eutils.ncbi.nlm.nih.gov is Disallow:/ for all agents, see skipped."
+
+  # --- engineering Q&A ----------------------------------------------------
+  - id: stackoverflow
+    name: Stack Overflow
+    domain: api.stackexchange.com
+    topics: [engineering, science]
+    language: en
+    region: global
+    priority: 25
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={query}&site=stackoverflow&pagesize=10&filter=withbody"
+        items_path: items
+        title: title
+        snippet: excerpt
+        body_field: body
+        url_field: link
+        date: creation_date
+        probes: 1
+        max_results: 10
+    notes: "api.stackexchange.com is allowed and returns question bodies (filter=withbody), so the robots-disallowed question pages are never fetched."
+
+  - id: mathstackexchange
+    name: Mathematics Stack Exchange
+    domain: api.stackexchange.com
+    topics: [science]
+    language: en
+    region: global
+    priority: 30
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={query}&site=math&pagesize=10&filter=withbody"
+        items_path: items
+        title: title
+        snippet: excerpt
+        body_field: body
+        url_field: link
+        date: creation_date
+        probes: 1
+        max_results: 10
+    notes: "Same API host as stackoverflow with site=math."
+
+  - id: superuser
+    name: Super User
+    domain: api.stackexchange.com
+    topics: [engineering]
+    language: en
+    region: global
+    priority: 20
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={query}&site=superuser&pagesize=10&filter=withbody"
+        items_path: items
+        title: title
+        snippet: excerpt
+        body_field: body
+        url_field: link
+        date: creation_date
+        probes: 1
+        max_results: 10
+    notes: "Same API host as stackoverflow with site=superuser."
+
+  - id: docsrs
+    name: docs.rs (Rust crate docs)
+    domain: docs.rs
+    topics: [engineering]
+    language: en
+    region: global
+    priority: 30
+    index_max_age_days: 365
+    methods:
+      - type: sitemap
+        urls:
+          - https://docs.rs/sitemap.xml
+        max_urls: 20000
+        max_results: 20
+    notes: "Sitemap method discovered by `magnet scout docs.rs` (p_golden=0.62)."
+
+  # --- standards ----------------------------------------------------------
+  - id: rfceditor
+    name: RFC Editor
+    domain: www.rfc-editor.org
+    topics: [standards, engineering]
+    language: en
+    region: global
+    priority: 35
+    timeout_s: 10
+    methods:
+      - type: sitemap
+        urls:
+          - https://www.rfc-editor.org/sitemap.xml
+        max_urls: 30000
+        max_results: 20
+    notes: "robots.txt allows everything except /rfc/authors/, /rfc/rerendered/, /rfc/v3test/ and lists sitemap.xml; the HTML search page is JS-only, so RFCs are found via the sitemap index + BM25 (and open_web CDX on www.rfc-editor.org)."
+
+open_web:
+  # Best-effort open-web fallback, used only when the registry returns nothing.
+  # Common Crawl maps URL patterns, not page text, so it can only surface pages
+  # whose URL carries a query term; arxiv.org /abs pages, PubMed article pages
+  # and Cornell LII pages are all robots-allowed and appear here.
+  enabled: true
+  index: https://index.commoncrawl.org/CC-MAIN-2026-43-index
+  domains:
+    - en.wikipedia.org
+    - tr.wikipedia.org
+    - arxiv.org
+    - pubmed.ncbi.nlm.nih.gov
+    - www.ebi.ac.uk
+    - docs.rs
+    - www.rfc-editor.org
+    - law.cornell.edu
+    - github.com
+  max_domains: 3
+
+skipped:
+  - domain: export.arxiv.org
+    reason: "robots.txt is 'User-agent: * Disallow: /'; the arXiv API is not robots-allowed, so it is not called. arxiv.org/abs pages are allowed and stay in open_web."
+  - domain: eutils.ncbi.nlm.nih.gov
+    reason: "robots.txt is 'Disallow: /' for every agent; the PubMed E-utilities are not robots-allowed. Europe PMC REST (allowed) covers the PubMed corpus instead."
+  - domain: efts.sec.gov
+    reason: "robots.txt answers 403 (WAF body); Magnet treats 401/403/429/5xx robots as deny-all per RFC 9309, so the EDGAR full-text search API is not called."
+  - domain: api.fda.gov
+    reason: "robots.txt is 404 (nothing disallowed), but openFDA records carry no canonical public URL field, so results could not link out. CPSC's recall API in registry.yaml covers product recalls."
+  - domain: api.semanticscholar.org
+    reason: "robots.txt for the API host could not be verified as allowing /graph/v1/; Crossref + Europe PMC cover scholarly search."
+  - domain: eur-lex.europa.eu
+    reason: "No robots-allowed full-text search endpoint found (SPARQL endpoint not verified as allowed); EU law is reached via Wikipedia/Cornell LII fallback instead."

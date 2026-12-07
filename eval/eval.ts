@@ -192,8 +192,8 @@ function bootstrapCI(vals: number[], iters = 1000): [number, number] {
   return [means[Math.floor(iters * 0.025)]!, means[Math.floor(iters * 0.975)]!];
 }
 
-async function loadQueries(limit: number): Promise<QueryRow[]> {
-  const txt = await Bun.file(QUERIES_PATH).text();
+async function loadQueries(limit: number, path: string = QUERIES_PATH): Promise<QueryRow[]> {
+  const txt = await Bun.file(path).text();
   const rows = txt
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -208,6 +208,7 @@ async function startServer(
   fetchCachePath: string,
   budgetMs: number,
   indexPath: string | null,
+  registryPath: string | null = null,
 ) {
   const args = [
     "serve",
@@ -224,6 +225,9 @@ async function startServer(
     args.push("--no-index");
   } else {
     args.push("--index", indexPath);
+  }
+  if (registryPath !== null) {
+    args.push("--registry", registryPath);
   }
 
   const adminToken = crypto.randomUUID();
@@ -789,7 +793,9 @@ async function main() {
     throw new Error(`binary not found: ${bin} (run: cargo build --release)`);
   }
 
-  const queries = await loadQueries(limit);
+  const queriesPath = opts.queries ? String(opts.queries) : QUERIES_PATH;
+  const registryPath = opts.registry ? String(opts.registry) : null;
+  const queries = await loadQueries(limit, queriesPath);
   const providersOpt = opts.providers ? String(opts.providers) : "";
   const proMode = Boolean(opts.pro);
   const indexPath = opts["no-index"] ? null : String(opts.index ?? join(ROOT, "data", "site_index.sqlite"));
@@ -808,7 +814,7 @@ async function main() {
     if (providers.includes("magnet")) {
       const tmp = mkdtempSync(join(tmpdir(), "magnet-bench-"));
       try {
-        const srv = await startServer(bin, join(tmp, "pipe.sqlite"), join(tmp, "fetch.sqlite"), budgetMs, indexPath);
+        const srv = await startServer(bin, join(tmp, "pipe.sqlite"), join(tmp, "fetch.sqlite"), budgetMs, indexPath, registryPath);
         try {
           allRows.magnet = await runMagnetPass(srv.baseUrl, queries, k, false);
           await srv.clearQueries();
@@ -864,7 +870,7 @@ async function main() {
     deleteSqlite(cachePath);
     deleteSqlite(fetchCachePath);
   }
-  const srv = await startServer(bin, cachePath, fetchCachePath, budgetMs, indexPath);
+  const srv = await startServer(bin, cachePath, fetchCachePath, budgetMs, indexPath, registryPath);
   try {
     const health = (await (await fetch(`${srv.baseUrl}/health`)).json()) as any;
     const idxInfo = health?.index;

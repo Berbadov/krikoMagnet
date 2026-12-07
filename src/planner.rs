@@ -440,6 +440,144 @@ const TOPIC_TERMS: &[(&str, &[&str])] = &[
             "apple watch",
         ],
     ),
+    // Knowledge-work topics (registry.knowledge.yaml). Distinctive terms only,
+    // so consumer queries keep routing exactly as before.
+    (
+        "science",
+        &[
+            "paper",
+            "papers",
+            "research",
+            "study",
+            "arxiv",
+            "doi",
+            "journal",
+            "preprint",
+            "theorem",
+            "quantum",
+            "relativity",
+            "genetics",
+            "physics",
+            "chemistry",
+            "biology",
+            "astronomy",
+            "neuroscience",
+            "meta-analysis",
+            "statistical",
+            "bayesian",
+            "proof",
+            "algorithm",
+            "turing",
+            "halting",
+            "entanglement",
+        ],
+    ),
+    (
+        "medicine",
+        &[
+            "pubmed",
+            "medicine",
+            "medical",
+            "clinical",
+            "trial",
+            "drug",
+            "drugs",
+            "vaccine",
+            "vaccination",
+            "disease",
+            "diagnosis",
+            "treatment",
+            "therapy",
+            "fda",
+            "antibiotic",
+            "covid",
+            "mrna",
+            "protein",
+            "gene",
+            "genome",
+            "crispr",
+            "cancer",
+            "sequencing",
+        ],
+    ),
+    (
+        "law",
+        &[
+            "law",
+            "legal",
+            "lawsuit",
+            "court",
+            "supreme",
+            "statute",
+            "regulation",
+            "gdpr",
+            "copyright",
+            "patent",
+            "contract",
+            "amendment",
+            "miranda",
+            "liability",
+        ],
+    ),
+    (
+        "finance",
+        &[
+            "finance",
+            "financial",
+            "stock",
+            "stocks",
+            "market",
+            "markets",
+            "filing",
+            "earnings",
+            "investor",
+            "investing",
+            "portfolio",
+            "etf",
+            "bond",
+            "inflation",
+            "revenue",
+            "fiscal",
+            "bookkeeping",
+            "option",
+            "pricing",
+        ],
+    ),
+    (
+        "engineering",
+        &[
+            "engineering",
+            "software",
+            "rust",
+            "crate",
+            "compiler",
+            "database",
+            "sql",
+            "tcp",
+            "kernel",
+            "programming",
+            "hashmap",
+            "debug",
+            "pin",
+            "unpin",
+        ],
+    ),
+    (
+        "standards",
+        &[
+            "standard",
+            "standards",
+            "rfc",
+            "ietf",
+            "iso",
+            "specification",
+            "w3c",
+            "tls",
+            "unicode",
+            "robots.txt",
+            "protocol",
+        ],
+    ),
 ];
 
 const TR_STOPWORDS: &[&str] = &[
@@ -754,5 +892,40 @@ sites:
         assert_eq!(gen_plan.fallback.as_deref(), Some("general"));
         assert!(gen_plan.sites.contains(&"wikipedia".to_string()));
         assert!(!gen_plan.sites.contains(&"gsmarena".to_string()));
+    }
+
+    #[test]
+    fn planner_routes_knowledge_queries_via_knowledge_registry() {
+        let reg = load_registry(Path::new("registry.knowledge.yaml")).expect("knowledge registry");
+        let ranks = HashMap::new();
+
+        let med = plan_sites("crispr cas9 clinical trial phase 3", &reg, &ranks, 6);
+        assert!(med.topics.contains(&"medicine".to_string()));
+        assert!(med.sites.contains(&"europepmc".to_string()));
+        assert!(!med.sites.contains(&"rfceditor".to_string()));
+
+        let law = plan_sites(
+            "miranda warning fifth amendment supreme court",
+            &reg,
+            &ranks,
+            6,
+        );
+        assert!(law.topics.contains(&"law".to_string()));
+        assert!(law.sites.contains(&"wikipedia".to_string()));
+
+        let std = plan_sites("rfc 9309 robots exclusion protocol", &reg, &ranks, 6);
+        assert!(std.sites.contains(&"rfceditor".to_string()));
+
+        let eng = plan_sites("rust pin unpin hashmap documentation", &reg, &ranks, 6);
+        assert!(eng.sites.contains(&"stackoverflow".to_string()));
+        assert!(eng.sites.contains(&"docsrs".to_string()));
+
+        let tr = plan_sites("fotosentez nasıl çalışır", &reg, &ranks, 6);
+        assert_eq!(tr.language, "tr");
+        assert!(tr.sites.contains(&"wikipedia-tr".to_string()));
+
+        let general = plan_sites("what is machine learning", &reg, &ranks, 6);
+        assert_eq!(general.fallback.as_deref(), Some("general"));
+        assert!(general.sites.contains(&"wikipedia".to_string()));
     }
 }

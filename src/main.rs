@@ -41,7 +41,32 @@ use crate::search::{
 };
 use crate::server::{AppState, ServerConfig};
 
-const MCP_INSTRUCTIONS: &str = "Kriko Magnet searches a curated registry of high-value review, complaint, recall and repair sites (plus general reference fallback) without a search-engine provider, then extracts the page text politely (honest user agent, robots.txt, >=1s per host). Use magnet_search for product/buying questions or general lookups; use magnet_fetch to read one page (robots-disallowed URLs are refused); use magnet_health when results look empty or stale.";
+const MCP_INSTRUCTIONS: &str = "Kriko Magnet searches a curated registry of high-value review, complaint, recall and repair sites (plus general reference fallback) without a search-engine provider, then extracts the page text politely (honest user agent, robots.txt, >=1s per host). Use magnet_search for product/buying questions or general lookups, magnet_knowledge_search for knowledge work (reference, scholarly, standards, professional Q&A via registry.knowledge.yaml); use magnet_fetch to read one page (robots-disallowed URLs are refused); use magnet_health when results look empty or stale.";
+
+fn knowledge_registry_path() -> PathBuf {
+    std::env::var("MAGNET_KNOWLEDGE_REGISTRY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("registry.knowledge.yaml"))
+}
+
+fn knowledge_index_path() -> PathBuf {
+    std::env::var("MAGNET_KNOWLEDGE_INDEX")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data").join("knowledge_index.sqlite"))
+}
+
+fn knowledge_search_config(page_budget_ms: u64) -> SearchConfig {
+    SearchConfig {
+        registry_path: knowledge_registry_path(),
+        index_path: Some(knowledge_index_path()),
+        page_budget_ms,
+        ..Default::default()
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -75,10 +100,19 @@ fn parse_search_cfg(
     args: &[String],
     default_budget_ms: u64,
 ) -> Result<(SearchConfig, Vec<String>), String> {
-    let mut cfg = SearchConfig {
-        page_budget_ms: default_budget_ms,
-        ..Default::default()
-    };
+    parse_search_cfg_base(
+        args,
+        SearchConfig {
+            page_budget_ms: default_budget_ms,
+            ..Default::default()
+        },
+    )
+}
+
+fn parse_search_cfg_base(
+    args: &[String],
+    mut cfg: SearchConfig,
+) -> Result<(SearchConfig, Vec<String>), String> {
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -116,6 +150,7 @@ async fn run_cli(args: &[String]) -> Result<i32, String> {
     let tail = &args[1..];
     match cmd {
         "search" => cmd_search(tail).await,
+        "know" => cmd_know(tail).await,
         "fetch" => cmd_fetch(tail).await,
         "serve" => cmd_serve(tail).await,
         "mcp" => cmd_mcp(tail).await,
@@ -136,6 +171,7 @@ fn print_usage() {
         "magnet v0.3.0 — engine-free, polite search\n\n\
          USAGE:\n  \
            magnet search <query> [-k 5] [--no-fetch] [--budget-ms MS] [--no-index]\n  \
+           magnet know <query> [-k 5] [--no-fetch] [--budget-ms MS]   (knowledge-work registry)\n  \
            magnet fetch <url>\n  \
            magnet serve [--host 127.0.0.1] [--port 8000] [--budget-ms MS] [--refresh-mins N]\n  \
            magnet mcp [--budget-ms 15000]\n  \
@@ -195,7 +231,22 @@ fn cmd_prune(args: &[String]) -> Result<i32, String> {
 }
 
 async fn cmd_search(args: &[String]) -> Result<i32, String> {
-    let (cfg, rest) = parse_search_cfg(args, 0)?;
+    run_search_cmd(args, 0, None).await
+}
+
+async fn cmd_know(args: &[String]) -> Result<i32, String> {
+    run_search_cmd(args, 0, Some(knowledge_search_config(0))).await
+}
+
+async fn run_search_cmd(
+    args: &[String],
+    default_budget_ms: u64,
+    base: Option<SearchConfig>,
+) -> Result<i32, String> {
+    let (cfg, rest) = match base {
+        Some(base) => parse_search_cfg_base(args, base)?,
+        None => parse_search_cfg(args, default_budget_ms)?,
+    };
     let mut k = 5usize;
     let mut fetch_pages = true;
     let mut query_parts = Vec::new();
@@ -707,17 +758,44 @@ fn unzip_first_entry(zip: &[u8]) -> Result<String, String> {
 
 async fn cmd_mcp(args: &[String]) -> Result<i32, String> {
     let (cfg, _) = parse_search_cfg(args, 15_000)?;
+    let tranco_path = cfg.tranco_path.clone();
     let searcher = Arc::new(Searcher::open(cfg)?);
     spawn_pruner(searcher.clone(), PruneConfig::from_env());
+    let know_cfg = {
+        let mut c = knowledge_search_config(15_000);
+        c.tranco_path = tranco_path;
+        c
+    };
+    let know_searcher = match Searcher::open(know_cfg) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!(
+                "warning: knowledge registry unavailable ({e}); magnet_knowledge_search falls back to the main registry"
+            );
+            searcher.clone()
+        }
+    };
     let slots = Arc::new(Semaphore::new(
         env_num("MAGNET_MCP_CONCURRENCY", 4usize).max(1),
     ));
-    run_mcp_loop(tokio::io::stdin(), tokio::io::stdout(), searcher, slots).await;
+    run_mcp_loop(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        searcher,
+        know_searcher,
+        slots,
+    )
+    .await;
     Ok(0)
 }
 
-async fn run_mcp_loop<R, W>(input: R, mut output: W, searcher: Arc<Searcher>, slots: Arc<Semaphore>)
-where
+async fn run_mcp_loop<R, W>(
+    input: R,
+    mut output: W,
+    searcher: Arc<Searcher>,
+    know_searcher: Arc<Searcher>,
+    slots: Arc<Semaphore>,
+) where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -738,12 +816,17 @@ where
         let Some(id) = req.get("id").cloned() else {
             continue;
         };
-        let (s, sl, tx) = (searcher.clone(), slots.clone(), tx.clone());
+        let (s, ks, sl, tx) = (
+            searcher.clone(),
+            know_searcher.clone(),
+            slots.clone(),
+            tx.clone(),
+        );
         tokio::spawn(async move {
             let inner_id = id.clone();
             let method = req["method"].as_str().unwrap_or("").to_string();
             let inner = tokio::spawn(async move {
-                handle_mcp_request(inner_id, &method, &req["params"], &s, &sl).await
+                handle_mcp_request(inner_id, &method, &req["params"], &s, &ks, &sl).await
             });
             let resp = inner.await.unwrap_or_else(|_| {
                 json!({
@@ -764,6 +847,7 @@ async fn handle_mcp_request(
     method: &str,
     params: &Value,
     searcher: &Arc<Searcher>,
+    know_searcher: &Arc<Searcher>,
     search_slots: &Arc<Semaphore>,
 ) -> Value {
     match method {
@@ -791,6 +875,7 @@ async fn handle_mcp_request(
             let args = &params["arguments"];
             let res = match name {
                 "magnet_search" => mcp_search(args, searcher, search_slots).await,
+                "magnet_knowledge_search" => mcp_search(args, know_searcher, search_slots).await,
                 "magnet_fetch" => mcp_fetch(args, searcher).await,
                 "magnet_health" => mcp_health(args, searcher).await,
                 other => Err(format!("Unknown tool: {other}")),
@@ -832,6 +917,28 @@ fn mcp_tool_defs() -> Value {
                         "type": "boolean", "default": false,
                         "description": "Add each page's extracted text (`clean_markdown`) to the result rows. Off by default because it makes responses large; coding agents that read the docs themselves want it."
                     },
+                    "prefer_domains": {
+                        "type": "array", "items": { "type": "string" }, "maxItems": MAX_HINT_DOMAINS,
+                        "description": "Domains to rank up for this request only, e.g. from a profile kept on the user's device. Never stored or logged."
+                    },
+                    "avoid_domains": {
+                        "type": "array", "items": { "type": "string" }, "maxItems": MAX_HINT_DOMAINS,
+                        "description": "Domains to rank down (not hide) for this request only. Never stored or logged."
+                    }
+                }
+            }
+        },
+        {
+            "name": "magnet_knowledge_search",
+            "description": "Knowledge-work search over the professional registry (registry.knowledge.yaml): reference, scholarly (Crossref, Europe PMC/PubMed), standards (RFC Editor, docs.rs) and Q&A (Stack Exchange) sources. Same polite pipeline as magnet_search.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Natural-language knowledge query." },
+                    "k": { "type": "integer", "default": 5, "minimum": 1, "maximum": 10 },
+                    "lang": { "type": ["string", "null"], "enum": ["en", "tr", null] },
+                    "fetch": { "type": "boolean", "default": true },
                     "prefer_domains": {
                         "type": "array", "items": { "type": "string" }, "maxItems": MAX_HINT_DOMAINS,
                         "description": "Domains to rank up for this request only, e.g. from a profile kept on the user's device. Never stored or logged."
@@ -1095,19 +1202,48 @@ mod tests {
             ..Default::default()
         };
         let searcher = Arc::new(Searcher::open(cfg).unwrap());
+        let know_searcher = Arc::new(
+            Searcher::open(SearchConfig {
+                registry_path: PathBuf::from("registry.knowledge.yaml"),
+                tranco_path: dir.join("missing_tranco.txt"),
+                index_path: None,
+                cache_path: dir.join("pipe-know.sqlite"),
+                fetch_cache_path: dir.join("fetch-know.sqlite"),
+                learn_path: dir.join("learn-know.sqlite"),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         let lock = Arc::new(Semaphore::new(1));
 
-        let init = handle_mcp_request(json!(1), "initialize", &json!({}), &searcher, &lock).await;
+        let init = handle_mcp_request(
+            json!(1),
+            "initialize",
+            &json!({}),
+            &searcher,
+            &know_searcher,
+            &lock,
+        )
+        .await;
         assert_eq!(init["result"]["serverInfo"]["name"], "magnet");
 
-        let list = handle_mcp_request(json!(2), "tools/list", &json!({}), &searcher, &lock).await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        let list = handle_mcp_request(
+            json!(2),
+            "tools/list",
+            &json!({}),
+            &searcher,
+            &know_searcher,
+            &lock,
+        )
+        .await;
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
 
         let health = handle_mcp_request(
             json!(3),
             "tools/call",
             &json!({"name": "magnet_health", "arguments": {}}),
             &searcher,
+            &know_searcher,
             &lock,
         )
         .await;
@@ -1118,6 +1254,7 @@ mod tests {
             "tools/call",
             &json!({"name": "magnet_fetch", "arguments": {"url": "ftp://x.com"}}),
             &searcher,
+            &know_searcher,
             &lock,
         )
         .await;
@@ -1140,13 +1277,32 @@ mod tests {
             ..Default::default()
         };
         let searcher = Arc::new(Searcher::open(cfg).unwrap());
+        let know_searcher = Arc::new(
+            Searcher::open(SearchConfig {
+                registry_path: PathBuf::from("registry.knowledge.yaml"),
+                tranco_path: dir.join("missing_tranco.txt"),
+                index_path: None,
+                cache_path: dir.join("pipe-know.sqlite"),
+                fetch_cache_path: dir.join("fetch-know.sqlite"),
+                learn_path: dir.join("learn-know.sqlite"),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         let input: &'static [u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\
             {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\
             not json\n\
             {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n\
             {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"magnet_search\",\"arguments\":{\"query\":\" \"}}}\n";
         let (mut client, server_side) = tokio::io::duplex(1 << 16);
-        run_mcp_loop(input, server_side, searcher, Arc::new(Semaphore::new(2))).await;
+        run_mcp_loop(
+            input,
+            server_side,
+            searcher,
+            know_searcher,
+            Arc::new(Semaphore::new(2)),
+        )
+        .await;
         let mut out = String::new();
         tokio::io::AsyncReadExt::read_to_string(&mut client, &mut out)
             .await
