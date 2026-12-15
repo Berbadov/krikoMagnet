@@ -578,6 +578,30 @@ const TOPIC_TERMS: &[(&str, &[&str])] = &[
             "protocol",
         ],
     ),
+    (
+        "news",
+        &[
+            "news",
+            "headline",
+            "headlines",
+            "announced",
+            "announcement",
+            "released",
+            "launched",
+            "launch",
+            "startup",
+            "funding",
+            "acquisition",
+            "acquired",
+            "ipo",
+            "this week",
+            "hacker news",
+            "show hn",
+            "hn",
+            "tech",
+            "technology",
+        ],
+    ),
 ];
 
 const TR_STOPWORDS: &[&str] = &[

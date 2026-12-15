@@ -91,6 +91,64 @@ sites:
         max_results: 10
     notes: "www.ebi.ac.uk/robots.txt allows /europepmc/webservices/rest/; restricted to SRC:MED so every hit has a pmid and a stable PubMed article URL (article pages are robots-allowed). eutils.ncbi.nlm.nih.gov is Disallow:/ for all agents, see skipped."
 
+  - id: openalex
+    name: OpenAlex
+    domain: api.openalex.org
+    topics: [science, medicine, engineering, general]
+    language: en
+    region: global
+    priority: 32
+    timeout_s: 10
+    methods:
+      - type: json_search
+        url: "https://api.openalex.org/works?search={query}&per-page=10&select=id,title,doi,publication_year,primary_location,cited_by_count"
+        items_path: results
+        title: title
+        snippet: primary_location.source.display_name
+        url_field: doi
+        date: publication_year
+        probes: 2
+        max_results: 10
+    notes: "robots.txt is 'Allow: /'. Results link to DOI landing pages; the snippet is the source venue because OpenAlex has no plain-text abstract field."
+
+  # --- tech news / discussion --------------------------------------------
+  - id: hackernews
+    name: Hacker News (Algolia API)
+    domain: hn.algolia.com
+    topics: [news]
+    language: en
+    region: global
+    priority: 25
+    timeout_s: 8
+    methods:
+      - type: json_search
+        url: "https://hn.algolia.com/api/v1/search?query={query}&tags=story&hitsPerPage=10"
+        items_path: hits
+        title: title
+        snippet: story_text
+        url_field: url
+        date: created_at
+        probes: 1
+        max_results: 10
+    notes: "robots.txt returns 404, which RFC 9309 treats as allow-all. tags=story keeps hits to link posts that carry a url."
+
+  # --- engineering docs ---------------------------------------------------
+  - id: mdn
+    name: MDN Web Docs
+    domain: developer.mozilla.org
+    topics: [engineering, web]
+    language: en
+    region: global
+    priority: 22
+    index_max_age_days: 365
+    methods:
+      - type: sitemap
+        urls:
+          - https://developer.mozilla.org/sitemap.xml
+        max_urls: 30000
+        max_results: 20
+    notes: "robots.txt disallows /api/ (search API) but allows the sitemap, so docs are found via sitemap + BM25 like docs.rs."
+
   # --- engineering Q&A ----------------------------------------------------
   - id: stackoverflow
     name: Stack Overflow
@@ -188,6 +246,22 @@ sites:
         max_results: 20
     notes: "robots.txt allows everything except /rfc/authors/, /rfc/rerendered/, /rfc/v3test/ and lists sitemap.xml; the HTML search page is JS-only, so RFCs are found via the sitemap index + BM25 (and open_web CDX on www.rfc-editor.org)."
 
+  - id: ietf-datatracker
+    name: IETF Datatracker
+    domain: datatracker.ietf.org
+    topics: [standards, engineering]
+    language: en
+    region: global
+    priority: 18
+    index_max_age_days: 365
+    methods:
+      - type: sitemap
+        urls:
+          - https://datatracker.ietf.org/sitemap.xml
+        max_urls: 30000
+        max_results: 20
+    notes: "robots.txt only disallows /doc/pdf/; covers Internet-Drafts in addition to the published RFCs on rfc-editor.org."
+
 open_web:
   # Best-effort open-web fallback, used only when the registry returns nothing.
   # Common Crawl maps URL patterns, not page text, so it can only surface pages
@@ -205,6 +279,9 @@ open_web:
     - www.rfc-editor.org
     - law.cornell.edu
     - github.com
+    - developer.mozilla.org
+    - news.ycombinator.com
+    - datatracker.ietf.org
   max_domains: 3
 
 skipped:
@@ -220,3 +297,11 @@ skipped:
     reason: "robots.txt for the API host could not be verified as allowing /graph/v1/; Crossref + Europe PMC cover scholarly search."
   - domain: eur-lex.europa.eu
     reason: "No robots-allowed full-text search endpoint found (SPARQL endpoint not verified as allowed); EU law is reached via Wikipedia/Cornell LII fallback instead."
+  - domain: dblp.org
+    reason: "robots.txt disallows /search and /*.json, so the dblp publication API is not robots-allowed; OpenAlex and Crossref cover scholarly search instead."
+  - domain: query.wikidata.org
+    reason: "robots.txt disallows /sparql and /bigdata for every agent; Wikidata entity search would go through www.wikidata.org/w/api.php, which is Disallow like the Wikipedia action API."
+  - domain: api.github.com
+    reason: "robots.txt answers 403 (WAF), which Magnet treats as deny-all per RFC 9309 (same as efts.sec.gov); github.com pages stay in open_web."
+  - domain: stooq.com
+    reason: "robots.txt is 'User-agent: * Disallow: /' (only Bingbot/Googlebot are allowed); no finance-quote API is robots-allowed."
