@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
-use crate::text::{fault_intent, fault_signal};
+use crate::text::{fault_intent, fault_signal, share_model_names, tokenize};
 
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
@@ -41,6 +41,9 @@ pub struct RankInput {
     pub domain: String,
     pub title: String,
     pub snippet: String,
+    /// Title and snippet as the site wrote them. `title` and `snippet` are stemmed, and a stem
+    /// (`hyunda`) never equals the brand in the query.
+    pub words: String,
     pub published: String,
     pub discovery: f64,
 }
@@ -162,6 +165,13 @@ pub fn rank_docs(
         max_bm = 1.0;
     }
 
+    let pages: Vec<String> = docs.iter().map(|d| d.words.clone()).collect();
+    let mut words: Vec<HashSet<String>> = pages
+        .iter()
+        .map(|p| tokenize(p).into_iter().collect())
+        .collect();
+    share_model_names(&signals.identity, &pages, &mut words);
+
     let mut ranked: Vec<(usize, f64)> = Vec::with_capacity(n);
     for (i, doc) in docs.iter().enumerate() {
         if bm[i] <= 0.0 {
@@ -183,7 +193,7 @@ pub fn rank_docs(
                 .identity
                 .iter()
                 .filter(|t| {
-                    doc_tokens[i].iter().any(|d| {
+                    words[i].iter().any(|d| {
                         if t.bytes().any(|b| b.is_ascii_digit()) {
                             // A model code names one thing: c1 is not c15.
                             d == *t
@@ -229,30 +239,9 @@ mod tests {
         let mut tranco = HashMap::new();
         tranco.insert("rtings.com".to_string(), 1500);
         let docs = vec![
-            RankInput {
-                id: "a".into(),
-                domain: "rtings.com".into(),
-                title: "lg c1 oled review".into(),
-                snippet: "burn in test".into(),
-                published: "2026-11-01T00:00:00Z".into(),
-                discovery: 0.8,
-            },
-            RankInput {
-                id: "b".into(),
-                domain: "example.com".into(),
-                title: "random tv news".into(),
-                snippet: "oled panels".into(),
-                published: "2026-11-01T00:00:00Z".into(),
-                discovery: 0.1,
-            },
-            RankInput {
-                id: "c".into(),
-                domain: "rtings.com".into(),
-                title: "headphones guide".into(),
-                snippet: "wireless audio".into(),
-                published: "2026-11-01T00:00:00Z".into(),
-                discovery: 0.9,
-            },
+            doc("a", "rtings.com", "lg c1 oled review", "burn in test", 0.8),
+            doc("b", "example.com", "random tv news", "oled panels", 0.1),
+            doc("c", "rtings.com", "headphones guide", "wireless audio", 0.9),
         ];
         let ranked = rank_docs(
             "lg c1 burn in",
@@ -273,6 +262,7 @@ mod tests {
             domain: domain.into(),
             title: title.into(),
             snippet: snippet.into(),
+            words: format!("{title} {snippet}"),
             published: "2026-11-01T00:00:00Z".into(),
             discovery,
         }
@@ -307,6 +297,55 @@ mod tests {
             ranked[0].id, "product",
             "a page naming the model must beat a more authoritative page that does not"
         );
+    }
+
+    #[test]
+    fn a_brand_counts_even_if_its_stem_is_shorter() {
+        let query = "hyundai theta engine failure";
+        let stemmed = |id: &str, title: &str, discovery: f64| RankInput {
+            title: crate::text::ranker_text(title),
+            snippet: String::new(),
+            ..doc(id, "cars.test", title, "", discovery)
+        };
+        let ranked = rank_docs(
+            &crate::text::ranker_query(query),
+            &[
+                stemmed("other", "Theta engine failure explained", 0.95),
+                stemmed("brand", "Hyundai theta engine failure lawsuit", 0.1),
+            ],
+            &HashMap::new(),
+            1794000000.0,
+            &QuerySignals::from_query(query),
+        );
+        assert_eq!(ranked[0].id, "brand");
+    }
+
+    #[test]
+    fn a_hyphen_in_the_model_name_costs_nothing() {
+        let query = "ford f-150 transmission problems";
+        let ranked = rank_docs(
+            query,
+            &[
+                doc(
+                    "joined",
+                    "cars.test",
+                    "Ford F150 transmission problems",
+                    "",
+                    0.95,
+                ),
+                doc(
+                    "split",
+                    "cars.test",
+                    "Ford F-150 transmission problems",
+                    "",
+                    0.3,
+                ),
+            ],
+            &HashMap::new(),
+            1794000000.0,
+            &QuerySignals::from_query(query),
+        );
+        assert_eq!(ranked[0].id, "split");
     }
 
     #[test]

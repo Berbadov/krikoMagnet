@@ -193,6 +193,6 @@ The image runs as user ID 10001. It keeps all state in the `/app/data` volume. I
 |---|---|
 | `src/` | Rust source of the `magnet` program. |
 | `tests/` | Integration test `privacy.rs`. |
-| `eval/` | Evaluation script `eval.ts`. Query files `queries.jsonl` and `knowledge_queries.jsonl`. Relevance file `open_qrels.jsonl`. |
+| `eval/` | Evaluation script `eval.ts`. Query files `queries.jsonl`, `car_queries.jsonl` (car faults) and `knowledge_queries.jsonl`. Relevance file `open_qrels.jsonl`. |
 | `agent/` | Python prototype that pairs a small language model with Magnet. Includes benchmark scripts and `setup.sh`. |
 | `registry.knowledge.yaml` | Knowledge-work sites for `magnet know` and `magnet_knowledge_search`. |
