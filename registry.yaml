@@ -198,6 +198,38 @@ sites:
         max_results: 30
     notes: "The content sitemap holds reviews and features; vehicle sitemaps are separate."
 
+  - id: carcomplaints
+    name: CarComplaints
+    domain: carcomplaints.com
+    topics: [cars, complaints, recalls]
+    language: en
+    region: us
+    index_max_age_days: 3650
+    methods:
+      - type: sitemap
+        urls:
+          - https://www.carcomplaints.com/sitemap-news.xml
+          - https://www.carcomplaints.com/news/sitemap.xml
+          - https://www.carcomplaints.com/sitemap-investigations.xml
+        max_urls: 30000
+        max_results: 40
+    notes: "Checked 2026-12-22. robots.txt allows the pages. The terms ban commercial use of the RSS feeds, so use only the sitemaps. sitemap-news.xml stops in March 2025; news/sitemap.xml lists only the last days, so newer articles arrive through `index refresh`. sitemap-recalls.xml is left out: its URLs hold only campaign numbers."
+
+  - id: torquenews
+    name: Torque News
+    domain: torquenews.com
+    topics: [cars, reviews]
+    language: en
+    region: us
+    index_max_age_days: 2190
+    methods:
+      - type: sitemap
+        urls:
+          - https://www.torquenews.com/sitemap.xml
+        max_urls: 60000
+        max_results: 40
+    notes: "Checked 2026-12-22. robots.txt allows the articles and the sitemap. No terms page was found. Many articles retell owner posts."
+
   - id: webtekno
     name: Webtekno
     domain: webtekno.com
@@ -901,4 +933,14 @@ skipped:
   - domain: autocar.co.uk
     reason: "202 bot challenge with the honest UA."
   - domain: motor1.com
+    reason: "403 with the honest UA."
+  - domain: thedrive.com
+    reason: "robots.txt allows the pages, but the terms of its owner Recurrent ban robots, commercial use and AI use."
+  - domain: motorbiscuit.com
+    reason: "robots.txt allows the pages, but the terms ban robots and spiders."
+  - domain: greencarreports.com
+    reason: "robots.txt allows the pages, but the Internet Brands terms ban crawlers, scrapers and RSS reuse."
+  - domain: autosafety.org
+    reason: "robots.txt blocks AI agents by name."
+  - domain: insideevs.com
     reason: "403 with the honest UA."
