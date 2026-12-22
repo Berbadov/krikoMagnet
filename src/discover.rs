@@ -283,6 +283,9 @@ pub fn parse_xml(text: &str) -> (String, Vec<XmlEntry>) {
     let mut root_kind = String::new();
     let mut entries = Vec::new();
     let mut in_item = false;
+    // Open elements inside the entry. Only its direct children are its fields: the `<image:loc>` in
+    // an `<image:image>` is not the page address. News and video titles do describe the page.
+    let mut depth = 0usize;
     let mut cur = XmlEntry::default();
     let mut cur_tag = String::new();
     let mut buf = Vec::new();
@@ -293,15 +296,11 @@ pub fn parse_xml(text: &str) -> (String, Vec<XmlEntry>) {
                 let tag = local_name(e.name().as_ref());
                 if root_kind.is_empty() {
                     root_kind = tag.clone();
-                } else if (root_kind == "sitemapindex" && tag == "sitemap")
-                    || (root_kind == "urlset" && tag == "url")
-                    || (root_kind == "rss" && tag == "item")
-                    || (root_kind == "feed" && tag == "entry")
-                {
-                    in_item = true;
-                    cur = XmlEntry::default();
                 } else if in_item {
-                    if root_kind == "feed" && tag == "link" {
+                    depth += 1;
+                    let is_field =
+                        depth == 1 || matches!(e.name().as_ref(), b"news:title" | b"video:title");
+                    if depth == 1 && root_kind == "feed" && tag == "link" {
                         let mut href = None;
                         let mut rel = String::from("alternate");
                         for attr in e.attributes().flatten() {
@@ -318,12 +317,20 @@ pub fn parse_xml(text: &str) -> (String, Vec<XmlEntry>) {
                             cur.link = href;
                         }
                     }
-                    cur_tag = tag;
+                    cur_tag = if is_field { tag } else { String::new() };
+                } else if (root_kind == "sitemapindex" && tag == "sitemap")
+                    || (root_kind == "urlset" && tag == "url")
+                    || (root_kind == "rss" && tag == "item")
+                    || (root_kind == "feed" && tag == "entry")
+                {
+                    in_item = true;
+                    depth = 0;
+                    cur = XmlEntry::default();
                 }
             }
             Ok(Event::Empty(e)) => {
                 let tag = local_name(e.name().as_ref());
-                if in_item && root_kind == "feed" && tag == "link" {
+                if in_item && depth == 0 && root_kind == "feed" && tag == "link" {
                     let mut href = None;
                     let mut rel = String::from("alternate");
                     for attr in e.attributes().flatten() {
@@ -355,20 +362,14 @@ pub fn parse_xml(text: &str) -> (String, Vec<XmlEntry>) {
                     assign_xml_field(&root_kind, &cur_tag, v.trim(), &mut cur);
                 }
             }
-            Ok(Event::End(e)) => {
-                let tag = local_name(e.name().as_ref());
-                if in_item
-                    && ((root_kind == "sitemapindex" && tag == "sitemap")
-                        || (root_kind == "urlset" && tag == "url")
-                        || (root_kind == "rss" && tag == "item")
-                        || (root_kind == "feed" && tag == "entry"))
-                {
+            Ok(Event::End(_)) => {
+                cur_tag.clear();
+                if in_item && depth == 0 {
                     in_item = false;
-                    cur_tag.clear();
                     finalize_xml_entry(&root_kind, cur, &mut entries);
                     cur = XmlEntry::default();
-                } else {
-                    cur_tag.clear();
+                } else if in_item {
+                    depth -= 1;
                 }
             }
             Ok(Event::Eof) => break,
@@ -2352,6 +2353,34 @@ mod tests {
         let ranked = score_candidates("samsung buzdolabı sorunu", cands, 5);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].url.contains("samsung_refrigerator"));
+    }
+
+    #[test]
+    fn nested_fields_do_not_replace_the_fields_of_the_entry() {
+        let (kind, entries) = parse_xml(
+            r#"<urlset xmlns:image="i" xmlns:news="n"><url><loc>https://example.com/lg-c1-review</loc>
+            <lastmod>2026-11-02</lastmod>
+            <image:image><image:loc>https://example.com/c1.jpg</image:loc><image:title>front</image:title></image:image></url>
+            <url><loc>https://example.com/n2</loc><news:news><news:publication><news:name>Paper</news:name></news:publication>
+            <news:title>Dryer recall</news:title></news:news>
+            <image:image><image:loc>https://example.com/n2.jpg</image:loc><image:title>photo</image:title></image:image></url></urlset>"#,
+        );
+        assert_eq!((kind.as_str(), entries.len()), ("urlset", 2));
+        assert_eq!(
+            entries[0].loc.as_deref(),
+            Some("https://example.com/lg-c1-review")
+        );
+        assert_eq!(entries[0].lastmod.as_deref(), Some("2026-11-02"));
+        assert_eq!(entries[0].title, None);
+        assert_eq!(entries[1].loc.as_deref(), Some("https://example.com/n2"));
+        assert_eq!(entries[1].title.as_deref(), Some("Dryer recall"));
+
+        let (_, feed) = parse_xml(
+            r#"<feed><entry><title>Recall notice</title><link rel="alternate" href="https://example.com/n1"/>
+            <source><title>Other feed</title><id>https://example.com/other</id></source></entry></feed>"#,
+        );
+        assert_eq!(feed[0].title.as_deref(), Some("Recall notice"));
+        assert_eq!(feed[0].link.as_deref(), Some("https://example.com/n1"));
     }
 
     #[test]

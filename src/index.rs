@@ -680,6 +680,9 @@ pub async fn ingest_site(
     let mut feeds = 0usize;
     let mut robots = 0usize;
     let mut errors = Vec::new();
+    // A full build replaces every row of the site, so it needs the unchanged files too. A 304 answer
+    // carries their saved text. A refresh leaves the rows of an unchanged file in place.
+    let skip_unchanged = !full;
     let opts = GetOpts {
         conditional: true,
         ..Default::default()
@@ -716,7 +719,7 @@ pub async fn ingest_site(
                     res.headers.get("last-modified").map(String::as_str),
                     0,
                 );
-                if res.not_modified {
+                if res.not_modified && skip_unchanged {
                     continue;
                 }
                 let (root_kind, entries) = parse_xml(&res.text);
@@ -742,7 +745,7 @@ pub async fn ingest_site(
                             ));
                             continue;
                         }
-                        if res2.not_modified {
+                        if res2.not_modified && skip_unchanged {
                             continue;
                         }
                         let (k, e) = parse_xml(&res2.text);
@@ -782,7 +785,7 @@ pub async fn ingest_site(
                 res.headers.get("last-modified").map(String::as_str),
                 0,
             );
-            if !res.not_modified {
+            if !(res.not_modified && skip_unchanged) {
                 let (fkind, entries) = parse_xml(&res.text);
                 feeds += 1;
                 rows.extend(rows_from_entries(site, &entries, &fkind));
@@ -920,6 +923,79 @@ mod tests {
             "expected cross-lingual concept CNF hit on ca"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every sitemap file answers 304 when the request has its ETag.
+    struct UnchangedSite;
+
+    impl crate::http::Transport for UnchangedSite {
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            headers: &'a HashMap<String, String>,
+            _timeout: std::time::Duration,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<crate::http::RawResponse, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let (body, etag) = match url.rsplit('/').next().unwrap_or("") {
+                    "robots.txt" => ("User-agent: *\nAllow: /\n", false),
+                    "index.xml" => (
+                        "<sitemapindex><sitemap><loc>https://example.com/a.xml</loc></sitemap>\
+                         <sitemap><loc>https://example.com/b.xml</loc></sitemap></sitemapindex>",
+                        false,
+                    ),
+                    "a.xml" => (
+                        "<urlset><url><loc>https://example.com/a1</loc></url>\
+                         <url><loc>https://example.com/a2</loc></url></urlset>",
+                        true,
+                    ),
+                    _ => (
+                        "<urlset><url><loc>https://example.com/b1</loc></url></urlset>",
+                        false,
+                    ),
+                };
+                let not_modified = etag && headers.contains_key("If-None-Match");
+                let mut out = HashMap::new();
+                if etag {
+                    out.insert("etag".to_string(), "\"v1\"".to_string());
+                }
+                Ok(crate::http::RawResponse {
+                    status: if not_modified { 304 } else { 200 },
+                    body: if not_modified { vec![] } else { body.into() },
+                    headers: out,
+                    final_url: url.to_string(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn full_build_keeps_the_pages_of_an_unchanged_sitemap_file() {
+        let dir = std::env::temp_dir().join(format!("magnet-304-{}", rand::rng().random::<u64>()));
+        let idx = SiteIndex::open(&dir.join("index.sqlite")).unwrap();
+        let mut fetcher =
+            Fetcher::with_transport(&dir.join("fetch.sqlite"), Box::new(UnchangedSite), 4, 0.0)
+                .unwrap();
+        fetcher.cache_ttl = 0.0; // as if the 24 h cache had expired
+        let site: Site = serde_yaml::from_str(
+            "{id: x, name: X, domain: example.com, topics: [], language: en,
+              methods: [{type: sitemap, url: 'https://example.com/index.xml'}]}",
+        )
+        .unwrap();
+        for build in 1..=2 {
+            let report = ingest_site(&site, &fetcher, &idx, true, 4).await;
+            assert_eq!(report.pages, 3, "build {build}: {:?}", report.errors);
+            assert_eq!(idx.site_pages("x"), 3, "build {build}");
+        }
+        // A refresh skips the unchanged file and must leave its pages alone.
+        ingest_site(&site, &fetcher, &idx, false, 4).await;
+        assert_eq!(idx.site_pages("x"), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
