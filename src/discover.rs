@@ -17,8 +17,8 @@ use crate::index::{SiteIndex, canonical_url};
 use crate::planner::{Method, Plan, Registry, Site, is_recall_query, plan_sites};
 use crate::ranker::RankInput;
 use crate::text::{
-    fold, is_model_token, iso_date, long_ago, match_tokens, product_aliases, query_terms,
-    ranker_text, slugify, stem_token, unslug,
+    fault_intent, fold, is_model_token, iso_date, long_ago, match_tokens, match_tokens_all,
+    product_aliases, query_terms, ranker_text, slugify, stem_token, unslug,
 };
 
 const SITE_TIMEOUT_S: f64 = 8.0;
@@ -138,6 +138,29 @@ pub const BRAND_TERMS: &[&str] = &[
     "toyota",
     "ford",
     "tesla",
+    "nissan",
+    "infiniti",
+    "lexus",
+    "acura",
+    "mazda",
+    "subaru",
+    "mitsubishi",
+    "suzuki",
+    "chevrolet",
+    "chevy",
+    "gmc",
+    "buick",
+    "cadillac",
+    "jeep",
+    "dodge",
+    "chrysler",
+    "volvo",
+    "porsche",
+    "jaguar",
+    "rivian",
+    "togg",
+    "byd",
+    "vw",
     "renault",
     "xiaomi",
     "redmi",
@@ -538,10 +561,11 @@ pub fn score_candidates(
         .cloned()
         .collect();
 
-    let texts: Vec<HashSet<String>> = candidates
+    let pages: Vec<String> = candidates
         .iter()
-        .map(|c| match_tokens(&format!("{} {}", c.title, c.snippet)))
+        .map(|c| format!("{} {}", c.title, c.snippet))
         .collect();
+    let texts = match_tokens_all(query, &pages);
     let n = candidates.len() as f64;
     let mut weights: HashMap<&str, f64> = HashMap::new();
     for term in &terms {
@@ -722,17 +746,21 @@ pub fn enforce_model_terms(query: &str, candidates: Vec<Candidate>) -> Vec<Candi
         .into_iter()
         .filter(|t| !model_terms.contains(t) && !gen_set.contains(t.as_str()))
         .collect();
-    let tokens_of = |c: &Candidate| match_tokens(&format!("{} {} {}", c.url, c.title, c.snippet));
+    let pages: Vec<String> = candidates
+        .iter()
+        .map(|c| format!("{} {} {}", c.url, c.title, c.snippet))
+        .collect();
+    let texts = match_tokens_all(query, &pages);
     let has_model = |toks: &HashSet<String>| model_terms.iter().any(|t| toks.contains(t.as_str()));
 
     if !context_terms.is_empty() {
         let both: Vec<Candidate> = candidates
             .iter()
-            .filter(|c| {
-                let toks = tokens_of(c);
-                has_model(&toks) && context_terms.iter().any(|t| toks.contains(t.as_str()))
+            .zip(&texts)
+            .filter(|(_, toks)| {
+                has_model(toks) && context_terms.iter().any(|t| toks.contains(t.as_str()))
             })
-            .cloned()
+            .map(|(c, _)| c.clone())
             .collect();
         if !both.is_empty() {
             return both;
@@ -740,8 +768,9 @@ pub fn enforce_model_terms(query: &str, candidates: Vec<Candidate>) -> Vec<Candi
     }
     let model_only: Vec<Candidate> = candidates
         .iter()
-        .filter(|c| has_model(&tokens_of(c)))
-        .cloned()
+        .zip(&texts)
+        .filter(|(_, toks)| has_model(toks))
+        .map(|(c, _)| c.clone())
         .collect();
     if model_only.is_empty() {
         candidates
@@ -754,7 +783,7 @@ pub fn enforce_brand_terms(query: &str, candidates: Vec<Candidate>) -> Vec<Candi
     let brand_tokens: Vec<String> = query_terms(query, false)
         .into_iter()
         .filter(|t| BRAND_TERMS.contains(&t.as_str()))
-        .map(|b| stem_token(&b))
+        .flat_map(|b| product_aliases(&b))
         .collect();
     if brand_tokens.is_empty() {
         return candidates;
@@ -831,12 +860,16 @@ fn collapse_paginated(candidates: Vec<Candidate>) -> Vec<Candidate> {
         .collect()
 }
 
+/// For a car query without a year, keeps the pages about the newest model years.
+/// A page about a fault stays useful for years, so fault queries keep every page. An older page also
+/// stays if it covers more of the query than every newer page does.
 fn latest_year(query: &str, candidates: Vec<Candidate>, topics: &[String]) -> Vec<Candidate> {
     static YEAR_RE: OnceLock<Regex> = OnceLock::new();
     let re = YEAR_RE.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
     if !topics.iter().any(|t| t == "cars")
         || topics.iter().any(|t| t == "recalls" || t == "complaints")
         || re.is_match(query)
+        || fault_intent(query)
     {
         return candidates;
     }
@@ -858,25 +891,46 @@ fn latest_year(query: &str, candidates: Vec<Candidate>, topics: &[String]) -> Ve
     if newest < 2020 {
         return candidates;
     }
-    let kept: Vec<Candidate> = candidates
+    let is_new: Vec<bool> = candidates
         .iter()
-        .filter(|c| {
-            let ys = years_of(c);
-            if newest >= cur_year - 1 {
-                ys.into_iter()
-                    .max()
-                    .map(|y| y >= newest - 1)
-                    .unwrap_or(false)
-            } else {
-                ys.into_iter()
-                    .max()
-                    .map(|y| y >= newest - 1)
-                    .unwrap_or(true)
-            }
+        .map(|c| {
+            years_of(c)
+                .into_iter()
+                .max()
+                .map(|y| y >= newest - 1)
+                .unwrap_or(newest < cur_year - 1)
         })
-        .cloned()
         .collect();
-    if kept.is_empty() { candidates } else { kept }
+    if !is_new.contains(&true) {
+        return candidates;
+    }
+    let gen_set = generic_set();
+    let words: Vec<Vec<String>> = query_terms(query, false)
+        .iter()
+        .filter(|t| !gen_set.contains(t.as_str()))
+        .map(|t| product_aliases(&stem_token(t)))
+        .collect();
+    let covered: Vec<usize> = candidates
+        .iter()
+        .map(|c| {
+            let toks = match_tokens(&format!("{} {} {}", c.url, c.title, c.snippet));
+            words
+                .iter()
+                .filter(|syns| syns.iter().any(|s| toks.contains(s)))
+                .count()
+        })
+        .collect();
+    let best_new = (0..candidates.len())
+        .filter(|&i| is_new[i])
+        .map(|i| covered[i])
+        .max()
+        .unwrap_or(0);
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| is_new[*i] || covered[*i] > best_new)
+        .map(|(_, c)| c)
+        .collect()
 }
 
 fn base_review_url(url: &str) -> String {
@@ -2276,6 +2330,7 @@ pub fn to_rank_inputs(candidates: &[Candidate]) -> Vec<RankInput> {
                 domain: base_domain(&c.url),
                 title: ranker_text(&c.title),
                 snippet: ranker_text(&c.snippet),
+                words: format!("{} {}", c.title, c.snippet),
                 published,
                 discovery: c.score,
             }
@@ -2353,6 +2408,68 @@ mod tests {
         let ranked = score_candidates("samsung buzdolabı sorunu", cands, 5);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].url.contains("samsung_refrigerator"));
+    }
+
+    fn page(url: &str) -> Candidate {
+        Candidate {
+            url: url.into(),
+            title: unslug(url),
+            snippet: String::new(),
+            published: None,
+            source: "ex".into(),
+            method: "sitemap".into(),
+            score: 0.0,
+            body: String::new(),
+        }
+    }
+
+    fn urls(candidates: Vec<Candidate>) -> Vec<String> {
+        candidates.into_iter().map(|c| c.url).collect()
+    }
+
+    #[test]
+    fn old_car_pages_stay_if_they_answer_better() {
+        let cars = ["cars".to_string()];
+        let y = Utc::now().year();
+        let new = format!("https://ex.test/{y}-honda-cr-v-hybrid-test");
+        let old = "https://ex.test/news/2018/honda-cr-v-oil-dilution-fix";
+        let older_review = "https://ex.test/2018-honda-cr-v-test";
+        let all = || vec![page(&new), page(old), page(older_review)];
+        assert_eq!(
+            urls(latest_year("honda cr-v oil dilution", all(), &cars)),
+            [new.as_str(), old]
+        );
+        assert_eq!(
+            urls(latest_year("honda cr-v review", all(), &cars)),
+            [new.as_str()]
+        );
+        assert_eq!(latest_year("honda cr-v problems", all(), &cars).len(), 3);
+    }
+
+    #[test]
+    fn a_model_name_matches_with_and_without_a_hyphen() {
+        let kept = enforce_model_terms(
+            "ford f-150 transmission problems",
+            vec![
+                page("https://ex.test/ford-f150-doors"),
+                page("https://ex.test/ford-f-150-transmission-lawsuit"),
+                page("https://ex.test/ford-escape-transmission"),
+            ],
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|c| !c.url.contains("escape")));
+    }
+
+    #[test]
+    fn a_number_after_a_word_is_not_a_model_name_by_itself() {
+        let kept = enforce_model_terms(
+            "airpods pro 2 crackling noise",
+            vec![
+                page("https://ex.test/airpods-pro-crackling-popping"),
+                page("https://ex.test/airpods-pro-2-review"),
+            ],
+        );
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]

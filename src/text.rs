@@ -38,6 +38,32 @@ const PRODUCT_GROUPS: &[&[&str]] = &[
     &["pressure", "basinc"],
     &["leak", "akitiyor", "akma"],
     &["drain", "tahliye", "bosaltma"],
+    &["volkswagen", "vw"],
+    &["chevrolet", "chevy"],
+    &["shattered", "exploded", "explosion", "burst"],
+    &["clicking", "creaking", "creak", "popping"],
+];
+
+/// Failures that a query names exactly. A page about another failure of the same product does not
+/// answer it: brake pads for a car do not answer "rear window shattered".
+const SYMPTOMS: &[&str] = &[
+    "shattered",
+    "exploded",
+    "explosion",
+    "burst",
+    "cracked",
+    "crackling",
+    "stalled",
+    "seized",
+    "clicking",
+    "creaking",
+    "creak",
+    "popping",
+    "rattling",
+    "squeaking",
+    "misfire",
+    "leaking",
+    "overheating",
 ];
 
 /// Words that mark a page as stating a fault. They are folded to ASCII.
@@ -57,6 +83,12 @@ pub const FAULT_STEMS: &[&str] = &[
     "complaint",
     "leak",
     "overheat",
+    "shatter",
+    "explod",
+    "crack",
+    "stall",
+    "seiz",
+    "misfir",
     "warranty",
     "repair",
     "glitch",
@@ -111,6 +143,17 @@ pub const FAULT_INTENT_WORDS: &[&str] = &[
     "bozuk",
     "fix",
     "tamir",
+    "kronik",
+];
+
+/// Phrases that mark the query as asking about a fault. They are folded like `FAULT_PHRASES`.
+const FAULT_INTENT_PHRASES: &[&str] = &[
+    "loses power",
+    "lost power",
+    "loss of power",
+    "won t start",
+    "won t restart",
+    "does not start",
 ];
 
 /// Failure statements that exist only as phrases. Folding turns an apostrophe into a space,
@@ -157,12 +200,23 @@ pub fn fault_signal(text: &str) -> bool {
     if tokenize(text).iter().any(|t| is_listed(t, stems)) {
         return true;
     }
-    let collapsed: String = fold(text)
+    let collapsed = collapse(text);
+    FAULT_PHRASES.iter().any(|p| collapsed.contains(p))
+}
+
+fn collapse(text: &str) -> String {
+    let spaced: String = fold(text)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect();
-    let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
-    FAULT_PHRASES.iter().any(|p| collapsed.contains(p))
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a stem names one exact failure, such as `shatter`.
+pub fn is_symptom(stem: &str) -> bool {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| SYMPTOMS.iter().map(|s| stem_token(s)).collect())
+        .contains(stem)
 }
 
 pub fn fault_intent(query: &str) -> bool {
@@ -170,7 +224,14 @@ pub fn fault_intent(query: &str) -> bool {
     let stems = fault_stems();
     query_terms(query, true)
         .iter()
-        .any(|t| is_listed(t, &intent) || is_listed(t, stems))
+        .any(|t| is_listed(t, &intent) || is_listed(t, stems) || is_symptom(&stem_token(t)))
+        || {
+            let collapsed = collapse(query);
+            FAULT_INTENT_PHRASES
+                .iter()
+                .chain(FAULT_PHRASES)
+                .any(|p| collapsed.contains(p))
+        }
 }
 
 fn stopwords() -> &'static HashSet<&'static str> {
@@ -378,6 +439,34 @@ pub fn match_tokens(text: &str) -> HashSet<String> {
     tokenize(text).into_iter().map(|t| stem_token(&t)).collect()
 }
 
+/// If one page writes a model name of the query as one word (`f150`), the pages that write it as two
+/// words (`f-150`) get that word too. If no page does, nothing is added: `airpods pro 2` must not
+/// turn into a model `pro2` that a page about AirPods Pro lacks.
+pub fn share_model_names(terms: &[String], pages: &[String], tokens: &mut [HashSet<String>]) {
+    let models: Vec<&String> = terms
+        .iter()
+        .filter(|t| is_model_token(t) && tokens.iter().any(|toks| toks.contains(*t)))
+        .collect();
+    if models.is_empty() {
+        return;
+    }
+    for (toks, page) in tokens.iter_mut().zip(pages) {
+        for pair in tokenize(page).windows(2) {
+            let joined = pair.concat();
+            if models.contains(&&joined) {
+                toks.insert(joined);
+            }
+        }
+    }
+}
+
+/// The `match_tokens` of each page, with shared model names.
+pub fn match_tokens_all(query: &str, pages: &[String]) -> Vec<HashSet<String>> {
+    let mut out: Vec<HashSet<String>> = pages.iter().map(|p| match_tokens(p)).collect();
+    share_model_names(&query_terms(query, false), pages, &mut out);
+    out
+}
+
 pub fn product_aliases(term: &str) -> Vec<String> {
     let map = alias_map();
     map.get(term)
@@ -411,7 +500,8 @@ pub fn ranker_query(text: &str) -> String {
 pub fn unslug(url: &str) -> String {
     static EXT_RE: OnceLock<Regex> = OnceLock::new();
     static SEP_RE: OnceLock<Regex> = OnceLock::new();
-    let ext_re = EXT_RE.get_or_init(|| Regex::new(r"(?i)\.(html?|php\d?|aspx?|jsp)$").unwrap());
+    let ext_re =
+        EXT_RE.get_or_init(|| Regex::new(r"(?i)\.([sx]?html?|php\d?|aspx?|jsp)$").unwrap());
     let sep_re = SEP_RE.get_or_init(|| Regex::new(r"[-_/]+").unwrap());
 
     let after_scheme = url.split_once("://").map(|x| x.1).unwrap_or(url);
@@ -496,6 +586,13 @@ mod tests {
         assert!(fault_intent("camasir makinesi sikayet"));
         assert!(!fault_intent("anker a1652 price"));
         assert!(!fault_intent("samsung galaxy s24 specs"));
+        assert!(fault_intent("nissan rogue rear window shattered"));
+        assert!(fault_intent("honda pilot steering wheel clicking noise"));
+        assert!(fault_intent("honda engine won't restart"));
+        assert!(!fault_intent("honda pilot towing capacity"));
+        assert!(!fault_signal(
+            "How to install the app: click here to download"
+        ));
 
         assert!(fault_signal("The hinge broke and Dell refused the repair"));
         assert!(fault_signal("Cihaz acildiktan sonra calismiyor"));

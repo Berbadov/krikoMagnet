@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use crate::discover::{BRAND_TERMS, generic_set};
 use crate::extract::SOFT_MIN_CHARS;
 use crate::text::{
-    fault_intent, fault_signal, is_model_token, match_tokens, product_aliases, query_terms,
-    stem_token, tokenize,
+    fault_intent, fault_signal, is_model_token, is_symptom, match_tokens, product_aliases,
+    query_terms, stem_token, tokenize,
 };
 
 const BODY_CHARS: usize = 4000;
@@ -17,6 +17,7 @@ pub const MIN_COVERAGE: f64 = 0.66;
 struct Concept {
     syns: Vec<String>,
     identity: bool,
+    symptom: bool,
 }
 
 fn generic_stems() -> &'static HashSet<String> {
@@ -51,6 +52,7 @@ fn concepts(query: &str) -> Vec<Concept> {
         out.push(Concept {
             syns,
             identity: is_identity(&t),
+            symptom: is_symptom(&stem),
         });
     }
     out
@@ -123,6 +125,7 @@ pub(crate) fn says_whats_wrong(r: &Value) -> bool {
 /// Scores whether a result list answers the query well enough to skip the paid fallback.
 /// For a fault query (`problem`, `recall`, `sorun`), a match must state a fault.
 /// A hub page, a spec sheet or a shop page names the product but does not answer the question.
+/// If the query names one exact failure (`shattered`), a match must state that failure or a synonym.
 pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
     let concepts = concepts(query);
     let want_fault = fault_intent(query);
@@ -145,8 +148,15 @@ pub fn assess(query: &str, results: &[Value], fetched: bool) -> Value {
         if want_fault && !says_whats_wrong(r) {
             continue;
         }
-        fault_seen = true;
         let full = tokens(r, BODY_CHARS);
+        if !concepts
+            .iter()
+            .filter(|c| c.symptom)
+            .all(|c| c.syns.iter().any(|s| full.contains(s)))
+        {
+            continue;
+        }
+        fault_seen = true;
         let cov = if concepts.is_empty() {
             1.0
         } else {
@@ -282,6 +292,28 @@ mod tests {
         let two = assess("lg c1 burn in", &[a, b], true);
         assert_eq!(two["confidence"], 1.0);
         assert_eq!(two["confidence_signals"]["matching"], 2);
+    }
+
+    #[test]
+    fn a_named_failure_must_be_on_the_page() {
+        let q = "nissan rogue rear window shattered";
+        let brakes = page(
+            "https://a.test/Nissan-Rogue-Rear-Rotors-Replacement",
+            "Nissan Rogue rear rotors and pads",
+            "Repair the rear brakes. Open the window before you start.",
+        );
+        let v = assess(q, &[brakes], true);
+        assert_eq!(v["sufficient"], false);
+        assert_eq!(
+            v["reason"],
+            "results name the product but none says what goes wrong with it"
+        );
+        let glass = page(
+            "https://b.test/nissan-rogue-rear-window-lawsuit",
+            "Nissan Rogue owners say the rear window exploded",
+            "The rear window broke while the car was parked.",
+        );
+        assert_eq!(assess(q, &[glass], true)["sufficient"], true);
     }
 
     #[test]
