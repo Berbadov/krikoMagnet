@@ -67,6 +67,11 @@ def ensure_server(budget_ms: int = 15000) -> subprocess.Popen | None:
         if healthy():
             return proc
         time.sleep(0.2)
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
     raise SystemExit("magnet serve did not come up")
 
 

@@ -57,7 +57,10 @@ impl SourceTrustStore {
     }
 
     pub fn record_estimate(&self, site_id: Option<&str>, est: &PosteriorEstimate) {
-        let host = est.host.to_ascii_lowercase();
+        let host = base_domain(&est.host);
+        if host.is_empty() {
+            return;
+        }
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let prev: Option<(f64, f64, i64, i64)> = conn
             .query_row(
@@ -152,7 +155,7 @@ impl SourceTrustStore {
     pub fn trust_map(&self) -> HashMap<String, f64> {
         let mut out = HashMap::new();
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Ok(mut stmt) = conn.prepare("SELECT host, p_trust FROM sources")
+        if let Ok(mut stmt) = conn.prepare("SELECT host, p_trust FROM sources ORDER BY updated ASC")
             && let Ok(rows) =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
         {
@@ -213,7 +216,11 @@ pub fn extract_sitemap_directives(robots_body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in robots_body.lines() {
         let trimmed = line.trim();
-        if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("sitemap:") {
+        if trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"sitemap:"))
+        {
             let url = trimmed[8..].trim();
             if (url.starts_with("http://") || url.starts_with("https://"))
                 && !out.iter().any(|x| x == url)
@@ -434,7 +441,13 @@ pub async fn scout_domain(
         return maybe_persist_registry(rep, reg, promote_path);
     }
 
-    if classify_fetch(home.status, &home.status_tag, home.text.len(), &home.text) == "soft-block"
+    let home_clean = crate::extract::extract_text(
+        &home.text,
+        Some(&home.final_url),
+        crate::extract::SOFT_MIN_CHARS,
+    );
+    let home_clean_chars = home_clean.chars().count();
+    if classify_fetch(home.status, &home.status_tag, home_clean_chars, &home.text) == "soft-block"
         && home.text.to_ascii_lowercase().contains("just a moment")
     {
         let rep = rejected_report(&host, domain, "Cloudflare/JS challenge on homepage".into());
@@ -727,6 +740,13 @@ fn maybe_persist_registry(
     rep
 }
 
+fn escape_yaml_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "'")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
 pub fn append_site_yaml(path: &Path, rep: &ScoutReport) -> Result<(), String> {
     let orig =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -758,7 +778,7 @@ pub fn append_site_yaml(path: &Path, rep: &ScoutReport) -> Result<(), String> {
         }
         entry.push_str("        max_urls: 15000\n        max_results: 30\n");
     }
-    let safe_reason = rep.reason.replace('"', "'");
+    let safe_reason = escape_yaml_quoted(&rep.reason);
     entry.push_str(&format!(
         "    notes: \"Promoted automatically by magnet scout ({safe_reason}).\"\n"
     ));
@@ -784,10 +804,28 @@ pub fn append_site_yaml(path: &Path, rep: &ScoutReport) -> Result<(), String> {
 pub fn append_skipped_yaml(path: &Path, domain: &str, reason: &str) -> Result<(), String> {
     let orig =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let safe_reason = reason.replace('"', "'");
+    let safe_reason = escape_yaml_quoted(reason);
     let block = format!("\n  - domain: {domain}\n    reason: \"{safe_reason}\"");
-    let updated = if orig.contains("\nskipped:") {
-        format!("{orig}{block}\n")
+    let updated = if let Some(pos) = orig
+        .find("\nskipped:")
+        .map(|i| i + 1)
+        .or_else(|| orig.starts_with("skipped:").then_some(0))
+    {
+        let line_end = orig[pos..]
+            .find('\n')
+            .map(|r| pos + r)
+            .unwrap_or(orig.len());
+        let after_colon = orig[pos + "skipped:".len()..line_end].trim();
+        let (head, tail) = if after_colon == "[]" {
+            (&orig[..pos + "skipped:".len()], &orig[line_end..])
+        } else {
+            orig.split_at(line_end)
+        };
+        if tail.is_empty() {
+            format!("{head}{block}\n")
+        } else {
+            format!("{head}{block}{tail}")
+        }
     } else {
         format!("{orig}\nskipped:{block}\n")
     };
@@ -880,6 +918,74 @@ mod tests {
         let reloaded = load_registry(&reg_copy).unwrap();
         assert!(reloaded.sites.iter().any(|s| s.domain == "golden.example"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_sitemap_directive_yaml_escape_skipped_block_and_trust_normalization() {
+        let robots = "User-agent: *\nŞİ\nSitemap: https://a.example/s.xml\n";
+        assert_eq!(
+            extract_sitemap_directives(robots),
+            vec!["https://a.example/s.xml"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("magnet-scout-hard-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg_path = dir.join("registry.yaml");
+        std::fs::write(
+            &reg_path,
+            "version: 1\nsites:\n  - id: acme\n    name: Acme\n    domain: acme.example\n    topics: [general]\n    language: en\n    methods:\n      - type: url_pattern\n        max_query_terms: 0\nskipped:\n  - domain: old.example\n    reason: \"ok\"\nopen_web:\n  enabled: false\n",
+        )
+        .unwrap();
+        append_skipped_yaml(&reg_path, "bad.example", "line1\nline2\r\\quoted\"").unwrap();
+        let loaded = load_registry(&reg_path).unwrap();
+        assert!(loaded.skipped.iter().any(|s| s.domain == "bad.example"));
+        let yaml_raw = std::fs::read_to_string(&reg_path).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml_raw).unwrap();
+        let skipped = parsed["skipped"].as_sequence().unwrap();
+        let entry = skipped
+            .iter()
+            .find(|v| v["domain"].as_str() == Some("bad.example"))
+            .expect("bad.example should be parsed under skipped:");
+        let reason = entry["reason"].as_str().unwrap();
+        assert_eq!(reason, "line1\nline2\r\\quoted'");
+
+        let store = SourceTrustStore::open(&dir.join("sources.sqlite")).unwrap();
+        let est = PosteriorEstimate {
+            host: "sub.norm.org".into(),
+            pages_sampled: 3,
+            p_golden: 0.9,
+            p_low: 0.8,
+            p_high: 0.95,
+            decision: "promote".into(),
+            log_odds: 2.2,
+            shape: SiteShape {
+                host: "sub.norm.org".into(),
+                pages_sampled: 3,
+                access_rate: 1.0,
+                median_yield: 0.7,
+                median_block_entropy: 0.5,
+                median_structured_ratio: 0.1,
+                median_section_cv: 0.5,
+                median_burstiness: 0.6,
+                median_zlib_ratio: 0.55,
+                median_mattr: 0.85,
+                median_trigram_repeat: 0.02,
+                median_specificity: 0.05,
+                median_link_density: 0.1,
+                median_affiliate_ratio: 0.0,
+                cross_page_dup: 0.01,
+                skeleton_cv: 0.4,
+            },
+            contributions: HashMap::new(),
+        };
+        store.record_estimate(Some("norm"), &est);
+        let conn = store.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let stored_host: String = conn
+            .query_row("SELECT host FROM sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_host, "norm.org");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

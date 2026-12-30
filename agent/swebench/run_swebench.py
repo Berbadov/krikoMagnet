@@ -219,6 +219,8 @@ def apply_edits(wt: str, text: str, allowed: list[str]) -> tuple[list[str], str]
             return [], f"{path} is not one of the files shown"
         fp = os.path.join(wt, path)
         src = open(fp).read()
+        if search == "":
+            return [], f"empty SEARCH block for {path}"
         if search in src:
             src = src.replace(search, replace, 1)
         else:

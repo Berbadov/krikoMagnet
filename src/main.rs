@@ -324,11 +324,13 @@ async fn cmd_serve(args: &[String]) -> Result<i32, String> {
     let searcher = Arc::new(Searcher::open(cfg)?);
     spawn_pruner(searcher.clone(), PruneConfig::from_env());
 
-    if refresh_mins > 0.0
+    if refresh_mins.is_finite()
+        && refresh_mins > 0.0
         && let Some(db) = idx_path
     {
+        let wait_mins = refresh_mins.min(24.0 * 60.0 * 30.0);
         tokio::spawn(async move {
-            let wait = std::time::Duration::from_secs_f64(refresh_mins * 60.0);
+            let wait = std::time::Duration::from_secs_f64(wait_mins * 60.0);
             loop {
                 tokio::time::sleep(wait).await;
                 if let Ok(reg) = load_registry(&reg_path) {
@@ -718,54 +720,91 @@ async fn cmd_tranco() -> Result<i32, String> {
     Ok(0)
 }
 
+const MAX_TRANCO_UNZIP_BYTES: usize = 64 * 1024 * 1024;
+
 fn unzip_first_entry(zip: &[u8]) -> Result<String, String> {
+    let read_u16 = |off: usize| -> Result<usize, String> {
+        let end = off.checked_add(2).ok_or("invalid zip bounds")?;
+        let b: [u8; 2] = zip
+            .get(off..end)
+            .ok_or("invalid zip bounds")?
+            .try_into()
+            .map_err(|_| "invalid zip bounds")?;
+        Ok(u16::from_le_bytes(b) as usize)
+    };
+    let read_u32 = |off: usize| -> Result<usize, String> {
+        let end = off.checked_add(4).ok_or("invalid zip bounds")?;
+        let b: [u8; 4] = zip
+            .get(off..end)
+            .ok_or("invalid zip bounds")?
+            .try_into()
+            .map_err(|_| "invalid zip bounds")?;
+        Ok(u32::from_le_bytes(b) as usize)
+    };
+
     // Read the compressed size from the central directory. A local header can hold zero there when the entry uses a data descriptor.
     let eocd = zip
         .windows(4)
         .rposition(|w| w == b"PK\x05\x06")
         .ok_or("invalid zip: missing EOCD")?;
-    let cd_offset = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
-    if zip.get(cd_offset..cd_offset + 4) != Some(b"PK\x01\x02") {
+    let cd_offset = read_u32(eocd.checked_add(16).ok_or("invalid zip bounds")?)?;
+    let cd_sig_end = cd_offset.checked_add(4).ok_or("invalid zip bounds")?;
+    if zip.get(cd_offset..cd_sig_end) != Some(b"PK\x01\x02") {
         return Err("invalid zip: missing central dir".into());
     }
-    let method = u16::from_le_bytes(zip[cd_offset + 10..cd_offset + 12].try_into().unwrap());
-    let comp_sz =
-        u32::from_le_bytes(zip[cd_offset + 20..cd_offset + 24].try_into().unwrap()) as usize;
-    let lfh_off =
-        u32::from_le_bytes(zip[cd_offset + 42..cd_offset + 46].try_into().unwrap()) as usize;
-    if zip.get(lfh_off..lfh_off + 4) != Some(b"PK\x03\x04") {
+    let method = read_u16(cd_offset.checked_add(10).ok_or("invalid zip bounds")?)?;
+    let comp_sz = read_u32(cd_offset.checked_add(20).ok_or("invalid zip bounds")?)?;
+    let lfh_off = read_u32(cd_offset.checked_add(42).ok_or("invalid zip bounds")?)?;
+    let lfh_sig_end = lfh_off.checked_add(4).ok_or("invalid zip bounds")?;
+    if zip.get(lfh_off..lfh_sig_end) != Some(b"PK\x03\x04") {
         return Err("invalid zip: missing local header".into());
     }
-    let name_len = u16::from_le_bytes(zip[lfh_off + 26..lfh_off + 28].try_into().unwrap()) as usize;
-    let extra_len =
-        u16::from_le_bytes(zip[lfh_off + 28..lfh_off + 30].try_into().unwrap()) as usize;
-    let data_start = lfh_off + 30 + name_len + extra_len;
-    let slice = zip
-        .get(data_start..data_start + comp_sz)
+    let name_len = read_u16(lfh_off.checked_add(26).ok_or("invalid zip bounds")?)?;
+    let extra_len = read_u16(lfh_off.checked_add(28).ok_or("invalid zip bounds")?)?;
+    let data_start = lfh_off
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
         .ok_or("invalid zip bounds")?;
-    let mut text = String::new();
-    match method {
-        0 => text = String::from_utf8_lossy(slice).into_owned(),
+    let data_end = data_start
+        .checked_add(comp_sz)
+        .ok_or("invalid zip bounds")?;
+    let slice = zip.get(data_start..data_end).ok_or("invalid zip bounds")?;
+    let text = match method {
+        0 => {
+            if slice.len() > MAX_TRANCO_UNZIP_BYTES {
+                return Err("zip entry exceeds 64 MiB limit".into());
+            }
+            String::from_utf8_lossy(slice).into_owned()
+        }
         8 => {
-            let mut dec = DeflateDecoder::new(slice);
-            dec.read_to_string(&mut text)
+            let mut dec = DeflateDecoder::new(slice).take((MAX_TRANCO_UNZIP_BYTES + 1) as u64);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
                 .map_err(|e| format!("inflate: {e}"))?;
+            if out.len() > MAX_TRANCO_UNZIP_BYTES {
+                return Err("zip entry exceeds 64 MiB limit".into());
+            }
+            String::from_utf8_lossy(&out).into_owned()
         }
         m => return Err(format!("unsupported zip compression {m}")),
-    }
+    };
     Ok(text)
 }
 
 async fn cmd_mcp(args: &[String]) -> Result<i32, String> {
     let (cfg, _) = parse_search_cfg(args, 15_000)?;
-    let tranco_path = cfg.tranco_path.clone();
-    let searcher = Arc::new(Searcher::open(cfg)?);
-    spawn_pruner(searcher.clone(), PruneConfig::from_env());
     let know_cfg = {
-        let mut c = knowledge_search_config(15_000);
-        c.tranco_path = tranco_path;
+        let mut c = knowledge_search_config(cfg.page_budget_ms);
+        c.tranco_path = cfg.tranco_path.clone();
+        c.cache_path = cfg.cache_path.clone();
+        c.fetch_cache_path = cfg.fetch_cache_path.clone();
+        c.sources_path = cfg.sources_path.clone();
+        c.learn_path = cfg.learn_path.clone();
         c
     };
+    let searcher = Arc::new(Searcher::open(cfg)?);
+    spawn_pruner(searcher.clone(), PruneConfig::from_env());
     let know_searcher = match Searcher::open(know_cfg) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -876,8 +915,8 @@ async fn handle_mcp_request(
             let res = match name {
                 "magnet_search" => mcp_search(args, searcher, search_slots).await,
                 "magnet_knowledge_search" => mcp_search(args, know_searcher, search_slots).await,
-                "magnet_fetch" => mcp_fetch(args, searcher).await,
-                "magnet_health" => mcp_health(args, searcher).await,
+                "magnet_fetch" => mcp_fetch(args, searcher, search_slots).await,
+                "magnet_health" => mcp_health(args, searcher, search_slots).await,
                 other => Err(format!("Unknown tool: {other}")),
             };
             let payload = match res {
@@ -939,6 +978,10 @@ fn mcp_tool_defs() -> Value {
                     "k": { "type": "integer", "default": 5, "minimum": 1, "maximum": 10 },
                     "lang": { "type": ["string", "null"], "enum": ["en", "tr", null] },
                     "fetch": { "type": "boolean", "default": true },
+                    "include_text": {
+                        "type": "boolean", "default": false,
+                        "description": "Add each page's extracted text (`clean_markdown`) to the result rows. Off by default because it makes responses large; coding agents that read the docs themselves want it."
+                    },
                     "prefer_domains": {
                         "type": "array", "items": { "type": "string" }, "maxItems": MAX_HINT_DOMAINS,
                         "description": "Domains to rank up for this request only, e.g. from a profile kept on the user's device. Never stored or logged."
@@ -958,7 +1001,7 @@ fn mcp_tool_defs() -> Value {
                 "required": ["url"],
                 "properties": {
                     "url": { "type": "string", "description": "Absolute http(s) URL to fetch." },
-                    "max_chars": { "type": "integer", "default": 8000, "minimum": 1, "maximum": 40000,
+                    "max_chars": { "type": "integer", "default": 8000, "minimum": 1, "maximum": crate::server::MAX_FETCH_CHARS,
                                    "description": "Extracted text to return, in characters." }
                 }
             }
@@ -982,8 +1025,11 @@ async fn mcp_search(
     slots: &Arc<Semaphore>,
 ) -> Result<Value, String> {
     let query = args["query"].as_str().unwrap_or("").trim().to_string();
-    if query.is_empty() {
-        return Err("query must be a non-empty string".into());
+    if query.is_empty() || query.chars().count() > crate::server::MAX_QUERY_CHARS {
+        return Err(format!(
+            "query must be 1..={} characters",
+            crate::server::MAX_QUERY_CHARS
+        ));
     }
     let k = match args.get("k") {
         None | Some(Value::Null) => 5usize,
@@ -1076,8 +1122,9 @@ async fn mcp_search(
         let filtered: Vec<Value> = rows
             .iter()
             .filter(|r| {
-                let s = r["site"].as_str().unwrap_or("");
-                searcher.site_languages.get(s).map(String::as_str) == Some(want_lang.as_str())
+                let u = r["url"].as_str().unwrap_or("");
+                crate::learn::site_for_url(&searcher.registry, u).map(|s| s.language.as_str())
+                    == Some(want_lang.as_str())
             })
             .cloned()
             .collect();
@@ -1135,22 +1182,54 @@ async fn mcp_search(
     }))
 }
 
-async fn mcp_fetch(args: &Value, searcher: &Arc<Searcher>) -> Result<Value, String> {
+async fn mcp_fetch(
+    args: &Value,
+    searcher: &Arc<Searcher>,
+    slots: &Arc<Semaphore>,
+) -> Result<Value, String> {
     let raw = args["url"].as_str().unwrap_or("").trim();
+    if raw.len() > 2048 {
+        return Err("url must be an absolute http(s) URL up to 2048 characters".into());
+    }
     let parsed = Url::parse(raw).map_err(|_| "url must be an absolute http(s) URL".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("url must be an absolute http(s) URL".into());
     }
-    let max_chars = args
-        .get("max_chars")
-        .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).clamp(1, crate::server::MAX_FETCH_CHARS))
-        .unwrap_or(8000);
+    let max_chars = match args.get("max_chars") {
+        None | Some(Value::Null) => 8000usize,
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| {
+                format!(
+                    "max_chars must be an integer from 1 to {}",
+                    crate::server::MAX_FETCH_CHARS
+                )
+            })?;
+            if !(1..=crate::server::MAX_FETCH_CHARS as i64).contains(&n) {
+                return Err(format!(
+                    "max_chars must be an integer from 1 to {}",
+                    crate::server::MAX_FETCH_CHARS
+                ));
+            }
+            n as usize
+        }
+    };
+    let _permit = slots
+        .acquire()
+        .await
+        .map_err(|_| "server is shutting down")?;
     Ok(searcher.fetch_page_clipped(raw, max_chars).await)
 }
 
-async fn mcp_health(args: &Value, searcher: &Arc<Searcher>) -> Result<Value, String> {
+async fn mcp_health(
+    args: &Value,
+    searcher: &Arc<Searcher>,
+    slots: &Arc<Semaphore>,
+) -> Result<Value, String> {
     let probe = args.get("probe").and_then(|v| v.as_bool()).unwrap_or(false);
+    let _permit = slots
+        .acquire()
+        .await
+        .map_err(|_| "server is shutting down")?;
     Ok(searcher.health(probe).await)
 }
 
@@ -1354,5 +1433,84 @@ mod tests {
         let raw = "![Image 1: hero](https://cdn.example.com/tv.jpg) ### Verdict The **[LG C1 OLED](https://example.com/lg)** remains great.";
         let out = clip_ws(&clean_snippet(raw), 280);
         assert_eq!(out, "Verdict The LG C1 OLED remains great.");
+    }
+
+    #[test]
+    fn unzip_first_entry_rejects_malformed_and_overflowing_headers() {
+        assert!(unzip_first_entry(b"PK\x05\x06short").is_err());
+        let mut fake = vec![0u8; 40];
+        fake[0..4].copy_from_slice(b"PK\x05\x06");
+        fake[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(unzip_first_entry(&fake).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_validation_and_knowledge_schema_hardening() {
+        let defs = mcp_tool_defs();
+        let know = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "magnet_knowledge_search")
+            .unwrap();
+        assert!(know["inputSchema"]["properties"]["include_text"].is_object());
+        let fetch_def = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "magnet_fetch")
+            .unwrap();
+        assert_eq!(
+            fetch_def["inputSchema"]["properties"]["max_chars"]["maximum"],
+            crate::server::MAX_FETCH_CHARS
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("magnet-mcp-val-{}", rand::rng().random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = SearchConfig {
+            registry_path: PathBuf::from("registry.yaml"),
+            tranco_path: dir.join("missing_tranco.txt"),
+            index_path: None,
+            cache_path: dir.join("pipe.sqlite"),
+            fetch_cache_path: dir.join("fetch.sqlite"),
+            sources_path: dir.join("sources.sqlite"),
+            learn_path: dir.join("learn.sqlite"),
+            ..Default::default()
+        };
+        let searcher = Arc::new(Searcher::open(cfg).unwrap());
+        let slots = Arc::new(Semaphore::new(2));
+
+        let long_q = "a".repeat(crate::server::MAX_QUERY_CHARS + 1);
+        assert!(
+            mcp_search(&json!({"query": long_q}), &searcher, &slots)
+                .await
+                .is_err()
+        );
+
+        let long_url = format!("https://example.com/{}", "x".repeat(2050));
+        assert!(
+            mcp_fetch(&json!({"url": long_url}), &searcher, &slots)
+                .await
+                .is_err()
+        );
+        for bad in [
+            json!(-1),
+            json!(0),
+            json!("100"),
+            json!(crate::server::MAX_FETCH_CHARS + 1),
+        ] {
+            assert!(
+                mcp_fetch(
+                    &json!({"url": "https://example.com/", "max_chars": bad}),
+                    &searcher,
+                    &slots
+                )
+                .await
+                .is_err(),
+                "expected error for max_chars={bad}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

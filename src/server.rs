@@ -29,7 +29,7 @@ const ROUTES: &[&str] = &[
     "/learn",
     "/learn/stats",
 ];
-const MAX_QUERY_CHARS: usize = 512;
+pub(crate) const MAX_QUERY_CHARS: usize = 512;
 const MAX_LEARN_BODY_BYTES: usize = 1024 * 1024;
 const MAX_K: usize = 20;
 pub(crate) const MAX_FETCH_CHARS: usize = 100_000;
@@ -76,22 +76,43 @@ fn bearer_matches(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            let (scheme, tok) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(tok)
+        })
         .is_some_and(|t| token_eq(t.trim(), expected))
+}
+
+struct RateState {
+    buckets: HashMap<IpAddr, (f64, Instant)>,
+    last_sweep: Option<Instant>,
 }
 
 pub struct RateLimiter {
     per_sec: f64,
     burst: f64,
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    state: Mutex<RateState>,
 }
 
 impl RateLimiter {
     pub fn new(per_min: f64, burst: f64) -> Self {
+        let per_sec = if per_min.is_finite() && per_min > 0.0 {
+            per_min / 60.0
+        } else {
+            0.0
+        };
+        let burst = if burst.is_finite() {
+            burst.max(1.0)
+        } else {
+            1.0
+        };
         Self {
-            per_sec: per_min / 60.0,
-            burst: burst.max(1.0),
-            buckets: Mutex::new(HashMap::new()),
+            per_sec,
+            burst,
+            state: Mutex::new(RateState {
+                buckets: HashMap::new(),
+                last_sweep: None,
+            }),
         }
     }
 
@@ -99,12 +120,29 @@ impl RateLimiter {
         if self.per_sec <= 0.0 {
             return Ok(());
         }
-        let mut map = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.len() >= MAX_RATE_KEYS {
-            let refill_s = self.burst / self.per_sec;
-            map.retain(|_, (_, at)| now.duration_since(*at).as_secs_f64() < refill_s);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.buckets.len() >= MAX_RATE_KEYS && !st.buckets.contains_key(&key) {
+            let due = st.last_sweep.is_none_or(|t| {
+                now.saturating_duration_since(t) >= std::time::Duration::from_secs(1)
+            });
+            if due {
+                let refill_s = self.burst / self.per_sec;
+                st.buckets.retain(|_, (_, at)| {
+                    now.saturating_duration_since(*at).as_secs_f64() < refill_s
+                });
+                st.last_sweep = Some(now);
+            }
+            if st.buckets.len() >= MAX_RATE_KEYS
+                && let Some(oldest) = st
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| *k)
+            {
+                st.buckets.remove(&oldest);
+            }
         }
-        let (tokens, last) = map.entry(key).or_insert((self.burst, now));
+        let (tokens, last) = st.buckets.entry(key).or_insert((self.burst, now));
         let elapsed = now.saturating_duration_since(*last).as_secs_f64();
         *tokens = (*tokens + elapsed * self.per_sec).min(self.burst);
         *last = now;
@@ -366,8 +404,11 @@ fn search_fields(p: &Value, query: &str) -> Value {
 }
 
 async fn clear_queries(State(st): State<Arc<AppState>>) -> Response {
-    st.searcher.cache.clear_queries();
-    Json(json!({ "ok": true })).into_response()
+    let s = st.searcher.clone();
+    match tokio::task::spawn_blocking(move || s.cache.clear_queries()).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
 }
 
 async fn learn(State(st): State<Arc<AppState>>, body: String) -> Response {
@@ -390,15 +431,24 @@ async fn learn_stats(State(st): State<Arc<AppState>>) -> Response {
             "learning store unavailable",
         );
     };
-    isolate(async move { store.stats() }).await
+    match tokio::task::spawn_blocking(move || store.stats()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
 }
 
 async fn metrics(State(st): State<Arc<AppState>>) -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        render_metrics(&st),
-    )
-        .into_response()
+    match tokio::task::spawn_blocking(move || render_metrics(&st)).await {
+        Ok(body) => ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+fn prom_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn render_metrics(st: &AppState) -> String {
@@ -474,7 +524,12 @@ fn render_metrics(st: &AppState) -> String {
         "magnet_circuit_open",
         circuits
             .into_iter()
-            .map(|(site, e)| (format!("{{site=\"{site}\"}}"), u8::from(e.open).to_string()))
+            .map(|(site, e)| {
+                (
+                    format!("{{site=\"{}\"}}", prom_escape(&site)),
+                    u8::from(e.open).to_string(),
+                )
+            })
             .collect(),
     );
     out
@@ -842,5 +897,39 @@ mod tests {
         assert_eq!(second.status().as_u16(), 429);
         assert!(second.headers().contains_key("retry-after"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bearer_case_insensitive_prom_escape_and_rate_limiter_cap() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("bEaReR secret-tok"),
+        );
+        assert!(bearer_matches(&h, "secret-tok"));
+        assert!(!bearer_matches(&h, "other"));
+
+        assert_eq!(prom_escape("a\"b\\c\nd\re"), "a\\\"b\\\\c\\nd\\re");
+
+        let nan_rl = RateLimiter::new(f64::NAN, f64::INFINITY);
+        let t0 = Instant::now();
+        assert!(nan_rl.check(IpAddr::V4(Ipv4Addr::LOCALHOST), t0).is_ok());
+
+        let rl = RateLimiter::new(60.0, 1.0);
+        for i in 0..(MAX_RATE_KEYS + 10) {
+            let oct = (i as u32).to_be_bytes();
+            let ip = IpAddr::V4(Ipv4Addr::new(oct[0], oct[1], oct[2], oct[3]));
+            let _ = rl.check(ip, t0 + Duration::from_millis(i as u64));
+        }
+        let len = rl
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buckets
+            .len();
+        assert!(
+            len <= MAX_RATE_KEYS,
+            "expected cap <= {MAX_RATE_KEYS}, got {len}"
+        );
     }
 }
