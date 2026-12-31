@@ -175,14 +175,48 @@ fn is_token(part: &str) -> bool {
             .any(|w| w.len() >= 16 && mixes_letters_digits(w))
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn personal_segment(seg: &str) -> bool {
-    let s = seg.to_ascii_lowercase();
+    let decoded = percent_decode_lossy(seg);
+    if decoded.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    let s = fold(&decoded);
     let stem = s.split('.').next().unwrap_or("");
+    let raw_low = seg.to_ascii_lowercase();
     s.contains('@')
-        || s.contains("%40")
+        || raw_low.contains("%40")
         || s.starts_with("my-")
         || PERSONAL_SEGMENTS.contains(&stem)
         || s.split('.').any(is_token)
+        || raw_low.split('.').any(is_token)
 }
 
 pub fn sanitize_url(raw: &str) -> Option<String> {
@@ -199,7 +233,11 @@ pub fn sanitize_url(raw: &str) -> Option<String> {
         _ => return None,
     };
     let path = u.path();
-    if path.split('/').any(personal_segment) {
+    let decoded_path = percent_decode_lossy(path);
+    if decoded_path.chars().any(|c| c.is_control())
+        || path.split('/').any(personal_segment)
+        || decoded_path.split(['/', '\\']).any(personal_segment)
+    {
         return None;
     }
     let out = format!("{}://{host}{path}", u.scheme());
@@ -615,8 +653,8 @@ impl LearnStore {
                 .collect()
         };
         let mut conn = self.lock();
-        decay(&conn, today, self.cfg.half_life_days).map_err(|e| format!("decay: {e}"))?;
         let tx = conn.transaction().map_err(|e| format!("tx: {e}"))?;
+        decay(&tx, today, self.cfg.half_life_days).map_err(|e| format!("decay: {e}"))?;
         let (mut accepted, mut rejected, mut errors) = (0usize, 0usize, Vec::new());
         for (line, item) in items {
             let obs = item
@@ -643,20 +681,30 @@ impl LearnStore {
 
     pub fn prune(&self, today: NaiveDate) -> Value {
         let cutoff = day_str(today - Duration::days(self.cfg.retention_days));
-        let conn = self.lock();
-        let urls = conn
-            .execute(
-                "DELETE FROM learned_urls WHERE last_day < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        let domains = conn
-            .execute(
-                "DELETE FROM domain_stats WHERE last_day < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        let days = decay(&conn, today, self.cfg.half_life_days).unwrap_or(0);
+        let mut conn = self.lock();
+        let (urls, domains, days) = match conn.transaction() {
+            Ok(tx) => {
+                let urls = tx
+                    .execute(
+                        "DELETE FROM learned_urls WHERE last_day < ?1",
+                        params![cutoff],
+                    )
+                    .unwrap_or(0);
+                let domains = tx
+                    .execute(
+                        "DELETE FROM domain_stats WHERE last_day < ?1",
+                        params![cutoff],
+                    )
+                    .unwrap_or(0);
+                let days = decay(&tx, today, self.cfg.half_life_days).unwrap_or(0);
+                if tx.commit().is_ok() {
+                    (urls, domains, days)
+                } else {
+                    (0, 0, 0)
+                }
+            }
+            Err(_) => (0, 0, 0),
+        };
         let _ = conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
         json!({ "urls_expired": urls, "domains_expired": domains, "decay_days": days })
     }
@@ -1217,6 +1265,13 @@ mod tests {
             "https://shop.example.com/r/0123456789abcdef0123456789abcdef",
             "https://shop.example.com/o/550e8400-e29b-41d4-a716-446655440000",
             "https://shop.example.com/s/AbC9dEf8GhI7jKl6MnO5pQr4StU3vWx2",
+            "https://shop.example.com/%6f%72%64%65%72/123",
+            "https://shop.example.com/sipari%C5%9F/123",
+            "https://shop.example.com/hesab%C4%B1m/bilgi",
+            "https://shop.example.com/shop%2forder/123",
+            "https://shop.example.com/review%00/123",
+            "https://shop.example.com/review%0a/123",
+            "https://shop.example.com/review%7f/123",
         ];
         for raw in bad {
             assert_eq!(sanitize_url(raw), None, "{raw}");

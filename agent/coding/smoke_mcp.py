@@ -31,7 +31,7 @@ check("transport is mcp", magnet.TRANSPORT == "mcp", magnet.TRANSPORT)
 srv = shared()
 check("handshake", srv.server_info.get("name") == "magnet", str(srv.server_info))
 tools = sorted(t["name"] for t in srv.tools())
-check("tools/list", tools == ["magnet_fetch", "magnet_health", "magnet_search"], str(tools))
+check("tools/list", tools == ["magnet_fetch", "magnet_health", "magnet_knowledge_search", "magnet_search"], str(tools))
 
 # 2. search returns version-pinned docs, with the page text the coder needs
 out = magnet.search("scipy==1.9.2 scipy.linalg.lu", k=3)

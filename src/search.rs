@@ -49,9 +49,20 @@ fn build_id() -> &'static str {
     })
 }
 
-fn query_key(k: usize, query: &str) -> String {
+fn registry_fingerprint(reg: &Registry) -> String {
+    let mut sites: Vec<&crate::planner::Site> = reg.sites.iter().collect();
+    sites.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.domain.cmp(&b.domain)));
+    let mut skipped: Vec<&str> = reg.skipped.iter().map(|s| s.domain.as_str()).collect();
+    skipped.sort();
     sha16(&format!(
-        "registry|g{QUERY_CACHE_GEN}|{}|{k}|{query}",
+        "v={}|sites={sites:?}|open_web={:?}|skipped={skipped:?}",
+        reg.version, reg.open_web
+    ))
+}
+
+fn query_key(registry_fp: &str, k: usize, query: &str) -> String {
+    sha16(&format!(
+        "{registry_fp}|g{QUERY_CACHE_GEN}|{}|{k}|{query}",
         build_id()
     ))
 }
@@ -237,10 +248,11 @@ pub fn spawn_pruner(searcher: Arc<Searcher>, cfg: PruneConfig) {
             {
                 log::emit(log::Level::Info, report);
             }
-            if cfg.interval_mins <= 0.0 {
+            if !cfg.interval_mins.is_finite() || cfg.interval_mins <= 0.0 {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs_f64(cfg.interval_mins * 60.0)).await;
+            let wait_mins = cfg.interval_mins.min(24.0 * 60.0 * 30.0);
+            tokio::time::sleep(Duration::from_secs_f64(wait_mins * 60.0)).await;
         }
     });
 }
@@ -277,11 +289,11 @@ impl Default for SearchConfig {
 
 pub struct Searcher {
     pub registry: Registry,
+    pub registry_fp: String,
     pub tranco: HashMap<String, u32>,
-    pub site_languages: HashMap<String, String>,
     pub index: Option<Arc<SiteIndex>>,
     pub fetcher: Arc<Fetcher>,
-    pub cache: PipelineCache,
+    pub cache: Arc<PipelineCache>,
     pub trust: Option<Arc<SourceTrustStore>>,
     pub learn: Option<Arc<LearnStore>>,
     pub breaker: Arc<CircuitBreaker>,
@@ -321,11 +333,7 @@ impl Searcher {
 
     pub fn open(cfg: SearchConfig) -> Result<Self, String> {
         let registry = load_registry(&cfg.registry_path)?;
-        let site_languages = registry
-            .sites
-            .iter()
-            .map(|s| (s.domain.to_ascii_lowercase(), s.language.clone()))
-            .collect();
+        let registry_fp = registry_fingerprint(&registry);
         let tranco = load_tranco(&cfg.tranco_path);
         let index = match cfg.index_path {
             Some(ref p) => Some(Arc::new(SiteIndex::open_pool(
@@ -335,15 +343,15 @@ impl Searcher {
             None => None,
         };
         let fetcher = Arc::new(Fetcher::open(&cfg.fetch_cache_path)?);
-        let cache = PipelineCache::open(&cfg.cache_path)?;
+        let cache = Arc::new(PipelineCache::open(&cfg.cache_path)?);
         let trust = SourceTrustStore::open(&cfg.sources_path).ok().map(Arc::new);
         let learn = LearnStore::open(&cfg.learn_path, LearnConfig::from_env())
             .ok()
             .map(Arc::new);
         Ok(Self {
             registry,
+            registry_fp,
             tranco,
-            site_languages,
             index,
             fetcher,
             cache,
@@ -437,10 +445,17 @@ impl Searcher {
         hints: &Hints,
     ) -> Value {
         let t0 = Instant::now();
-        let qh = query_key(k, query);
+        let qh = query_key(&self.registry_fp, k, query);
         let cacheable = fetch_pages && hints.is_empty();
         if cacheable
-            && let Some(cached_raw) = self.cache.get_query(&qh)
+            && let Some(cached_raw) = {
+                let cache = self.cache.clone();
+                let key = qh.clone();
+                tokio::task::spawn_blocking(move || cache.get_query(&key))
+                    .await
+                    .ok()
+                    .flatten()
+            }
             && let Ok(mut payload) = serde_json::from_str::<Value>(&cached_raw)
         {
             let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
@@ -477,11 +492,15 @@ impl Searcher {
             .robots_skips
             .load(std::sync::atomic::Ordering::Relaxed);
 
-        let trust_map = self
-            .trust
-            .as_ref()
-            .map(|t| t.trust_map())
-            .unwrap_or_default();
+        let trust_map = match self.trust {
+            Some(ref t) => {
+                let t = t.clone();
+                tokio::task::spawn_blocking(move || t.trust_map())
+                    .await
+                    .unwrap_or_default()
+            }
+            None => HashMap::new(),
+        };
         let mut disc: DiscoveryResult = discover(
             query,
             &self.registry,
@@ -516,7 +535,13 @@ impl Searcher {
             - f_rob0;
 
         let (boosts, learned) = match self.learn {
-            Some(ref l) => l.boosts(query),
+            Some(ref l) => {
+                let l = l.clone();
+                let q = query.to_string();
+                tokio::task::spawn_blocking(move || l.boosts(&q))
+                    .await
+                    .unwrap_or_default()
+            }
             None => Default::default(),
         };
         let injected = self.inject_learned(&mut disc.candidates, learned);
@@ -549,6 +574,7 @@ impl Searcher {
         let mut p_fetches = 0u64;
         let mut p_bytes = 0u64;
         let mut p_rob = 0u64;
+        let mut timed_out = false;
 
         if !fetch_pages {
             for (cid, score) in chosen {
@@ -570,8 +596,13 @@ impl Searcher {
                 let uh = sha16(&cand.url);
                 if !cand.body.is_empty() {
                     let dom = url_host(&cand.url);
-                    self.cache
-                        .set_content(&uh, &qh, &cand.url, &dom, &cand.body, "200");
+                    let cache = self.cache.clone();
+                    let (uh_c, qh_c, url_c, body_c) =
+                        (uh.clone(), qh.clone(), cand.url.clone(), cand.body.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cache.set_content(&uh_c, &qh_c, &url_c, &dom, &body_c, "200");
+                    })
+                    .await;
                     results.push(make_result(
                         cand,
                         *score,
@@ -583,7 +614,15 @@ impl Searcher {
                     ));
                     continue;
                 }
-                if let Some((md, st)) = self.cache.get_content(&uh, &qh) {
+                let cached_content = {
+                    let cache = self.cache.clone();
+                    let (uh_c, qh_c) = (uh.clone(), qh.clone());
+                    tokio::task::spawn_blocking(move || cache.get_content(&uh_c, &qh_c))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                if let Some((md, st)) = cached_content {
                     let st_val = st
                         .parse::<u16>()
                         .map(|n| json!(n))
@@ -604,18 +643,25 @@ impl Searcher {
                     0
                 };
                 let urls: Vec<String> = to_fetch.iter().map(|(_, c, _)| c.url.clone()).collect();
-                let mut fetched = fetch_many(&self.fetcher, &urls, remaining_ms).await;
+                let (mut fetched, batch_timeout) =
+                    fetch_many(&self.fetcher, &urls, remaining_ms).await;
+                timed_out |= batch_timeout;
                 if fetched.is_empty() && budget_ms > 0 && !urls.is_empty() {
-                    fetched = fetch_many(&self.fetcher, &urls[..1], 0).await;
+                    let (retry_fetched, retry_timeout) =
+                        fetch_many(&self.fetcher, &urls[..1], 0).await;
+                    fetched = retry_fetched;
+                    timed_out |= retry_timeout;
                 }
+                let mut verdicts: Vec<(String, &'static str)> = Vec::new();
+                let mut content_writes: Vec<(String, String, String, String, String)> = Vec::new();
                 for (cid, cand, score) in to_fetch {
                     if let Some(fr) = fetched.remove(&cand.url) {
                         if !fr.from_cache {
-                            p_fetches += 1;
-                            p_bytes += fr.html_bytes as u64;
-                            if let Some(ref ts) = self.trust {
-                                ts.record_fetch_verdict(&cand.url, fr.verdict);
+                            if fr.status_tag != "robots" {
+                                p_fetches += 1;
+                                p_bytes += fr.html_bytes as u64;
                             }
+                            verdicts.push((cand.url.clone(), fr.verdict));
                         }
                         if fr.status_tag == "robots" {
                             p_rob += 1;
@@ -632,8 +678,13 @@ impl Searcher {
                             fr.markdown.clone()
                         };
                         if st_str != "ERR" && fr.verdict != "soft-block" {
-                            self.cache
-                                .set_content(&uh, &qh, &cand.url, &dom, &clean_md, &st_str);
+                            content_writes.push((
+                                uh,
+                                cand.url.clone(),
+                                dom,
+                                clean_md.clone(),
+                                st_str,
+                            ));
                         }
                         let st_val = fr
                             .status_num
@@ -641,6 +692,27 @@ impl Searcher {
                             .unwrap_or_else(|| json!(fr.status_tag));
                         results.push(make_result(cand, score, &clean_md, st_val, t0, false, &cid));
                     }
+                }
+                if !verdicts.is_empty()
+                    && let Some(ref ts) = self.trust
+                {
+                    let ts = ts.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (u, v) in verdicts {
+                            ts.record_fetch_verdict(&u, v);
+                        }
+                    })
+                    .await;
+                }
+                if !content_writes.is_empty() {
+                    let cache = self.cache.clone();
+                    let qh_c = qh.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (uh, url, dom, md, st) in content_writes {
+                            cache.set_content(&uh, &qh_c, &url, &dom, &md, &st);
+                        }
+                    })
+                    .await;
                 }
                 let order: HashMap<&str, usize> = chosen
                     .iter()
@@ -690,8 +762,10 @@ impl Searcher {
         });
         merge(&mut payload, verdict);
         let has_err = results.iter().any(|r| r["status"].as_str() == Some("ERR"));
-        if cacheable && !results.is_empty() && !has_err {
-            self.cache.set_query(&qh, &payload.to_string());
+        if cacheable && !results.is_empty() && !has_err && !timed_out {
+            let cache = self.cache.clone();
+            let raw = payload.to_string();
+            let _ = tokio::task::spawn_blocking(move || cache.set_query(&qh, &raw)).await;
         }
         if hints.is_empty()
             && let Some(ref l) = self.learn
@@ -702,7 +776,9 @@ impl Searcher {
                 .filter_map(|r| r["url"].as_str())
                 .map(base_domain)
                 .collect();
-            l.record_served(&served, today());
+            let l = l.clone();
+            let d = today();
+            let _ = tokio::task::spawn_blocking(move || l.record_served(&served, d)).await;
         }
         payload
     }
@@ -773,7 +849,9 @@ impl Searcher {
         if !res.from_cache
             && let Some(ref ts) = self.trust
         {
-            ts.record_fetch_verdict(&res.final_url, verdict);
+            let ts = ts.clone();
+            let u = res.final_url.clone();
+            let _ = tokio::task::spawn_blocking(move || ts.record_fetch_verdict(&u, verdict)).await;
         }
         let truncated = chars > max_chars;
         let clipped: String = text.chars().take(max_chars).collect();
@@ -798,7 +876,13 @@ impl Searcher {
         }
         let idx_report = match self.index {
             Some(ref idx) => {
-                let mut val = serde_json::to_value(idx.stats()).unwrap_or(json!(null));
+                let idx_c = idx.clone();
+                let stats = tokio::task::spawn_blocking(move || idx_c.stats())
+                    .await
+                    .ok();
+                let mut val = stats
+                    .and_then(|s| serde_json::to_value(s).ok())
+                    .unwrap_or(json!(null));
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("path".into(), json!(idx.path.display().to_string()));
                 }
@@ -814,11 +898,15 @@ impl Searcher {
             .collect();
         circuit_open.sort();
 
-        let trust_stats = self
-            .trust
-            .as_ref()
-            .map(|t| t.stats())
-            .unwrap_or_else(|| json!(null));
+        let trust_stats = match self.trust {
+            Some(ref t) => {
+                let t = t.clone();
+                tokio::task::spawn_blocking(move || t.stats())
+                    .await
+                    .unwrap_or(Value::Null)
+            }
+            None => json!(null),
+        };
 
         let mut report = json!({
             "ok": true,
@@ -845,12 +933,23 @@ impl Searcher {
                 set.spawn(async move {
                     let t0 = Instant::now();
                     let q = health_query_for(&site.id);
+                    let site_has_index = match idx_opt {
+                        Some(ref idx)
+                            if site
+                                .methods
+                                .iter()
+                                .any(|m| m.kind == "sitemap" || m.kind == "rss") =>
+                        {
+                            let idx_c = idx.clone();
+                            let sid = site.id.clone();
+                            tokio::task::spawn_blocking(move || idx_c.site_pages(&sid) > 0)
+                                .await
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
                     let (method, status, links) = if let Some(ref idx) = idx_opt
-                        && site
-                            .methods
-                            .iter()
-                            .any(|m| m.kind == "sitemap" || m.kind == "rss")
-                        && idx.site_pages(&site.id) > 0
+                        && site_has_index
                     {
                         let sid = site.id.clone();
                         let idx_c = idx.clone();
@@ -919,7 +1018,7 @@ async fn fetch_many(
     fetcher: &Arc<Fetcher>,
     urls: &[String],
     budget_ms: u64,
-) -> HashMap<String, FetchedPage> {
+) -> (HashMap<String, FetchedPage>, bool) {
     let mut set = JoinSet::new();
     for u in urls.iter().cloned() {
         let f = fetcher.clone();
@@ -977,12 +1076,14 @@ async fn fetch_many(
     }
 
     let mut out = HashMap::new();
+    let mut timed_out = false;
     if budget_ms > 0 {
         let deadline = tokio::time::sleep(Duration::from_millis(budget_ms));
         tokio::pin!(deadline);
         loop {
             tokio::select! {
                 _ = &mut deadline => {
+                    timed_out = true;
                     set.abort_all();
                     break;
                 }
@@ -1002,7 +1103,7 @@ async fn fetch_many(
             }
         }
     }
-    out
+    (out, timed_out)
 }
 
 fn make_result(
@@ -1137,7 +1238,7 @@ sites:
         assert_eq!(unlearned["plan"]["learned"], 0);
         assert!(unlearned["results"].as_array().unwrap().is_empty());
 
-        let qh = query_key(5, q);
+        let qh = query_key(&searcher.registry_fp, 5, q);
         let seeded = r#"{"results":[],"plan":{}}"#;
         searcher.cache.set_query(&qh, seeded);
         let with_hints = searcher.search(q, 5, true, None, &hints).await;
@@ -1145,6 +1246,9 @@ sites:
         assert_eq!(searcher.cache.get_query(&qh).as_deref(), Some(seeded));
         let cached = searcher.search(q, 5, true, None, &Hints::default()).await;
         assert_eq!(cached["query_cache_hit"], true);
+
+        let other_fp = sha16("other-registry");
+        assert_ne!(query_key(&other_fp, 5, q), qh);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1240,6 +1344,45 @@ sites:
             .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, 2, "vacuum should switch legacy caches to incremental");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_many_reports_timeout_when_budget_expires() {
+        use crate::http::{RawResponse, Transport};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct SlowTransport;
+        impl Transport for SlowTransport {
+            fn get<'a>(
+                &'a self,
+                url: &'a str,
+                _headers: &'a HashMap<String, String>,
+                _timeout: Duration,
+            ) -> Pin<Box<dyn Future<Output = Result<RawResponse, String>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Ok(RawResponse {
+                        status: 200,
+                        body: b"<html><body>slow</body></html>".to_vec(),
+                        headers: HashMap::new(),
+                        final_url: url.to_string(),
+                    })
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("magnet-timeout-{}", rand::random::<u64>()));
+        let fetcher = Arc::new(
+            Fetcher::with_transport(&dir.join("fetch.sqlite"), Box::new(SlowTransport), 2, 0.0)
+                .unwrap(),
+        );
+        let (res, timed_out) =
+            fetch_many(&fetcher, &["https://slow.example/page".into()], 30).await;
+        assert!(res.is_empty());
+        assert!(timed_out);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

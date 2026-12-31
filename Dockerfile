@@ -16,7 +16,7 @@ RUN apt-get update \
     && chown magnet:magnet /app/data
 WORKDIR /app
 COPY --from=build /src/target/release/magnet /usr/local/bin/magnet
-COPY registry.yaml ./
+COPY registry.yaml registry.knowledge.yaml ./
 USER magnet
 VOLUME ["/app/data"]
 ENV MAGNET_HOST=0.0.0.0 \

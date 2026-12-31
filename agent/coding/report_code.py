@@ -21,6 +21,8 @@ ORDER = list(LABEL)
 
 
 def ci(xs, iters=4000, seed=0):
+    if not xs:
+        return 0.0, 0.0
     rng = random.Random(seed)
     n = len(xs)
     m = sorted(sum(rng.choice(xs) for _ in range(n)) / n for _ in range(iters))

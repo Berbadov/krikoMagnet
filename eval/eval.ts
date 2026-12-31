@@ -112,7 +112,10 @@ function parseArgs(argv: string[]) {
 function normalizeUrl(raw: string): string {
   try {
     const u = new URL(raw.trim());
-    let path = decodeURIComponent(u.pathname || "/");
+    let path = u.pathname || "/";
+    try {
+      path = decodeURIComponent(path);
+    } catch {}
     if (path !== "/" && path.endsWith("/")) path = path.slice(0, -1);
     const scheme = u.protocol === "http:" || u.protocol === "https:" ? "https:" : u.protocol;
     let host = u.hostname.toLowerCase();
@@ -212,6 +215,7 @@ async function startServer(
   indexPath: string | null,
   registryPath: string | null = null,
 ) {
+  const stateTmp = mkdtempSync(join(tmpdir(), "magnet-eval-state-"));
   const args = [
     "serve",
     "--port",
@@ -220,6 +224,10 @@ async function startServer(
     cachePath,
     "--fetch-cache",
     fetchCachePath,
+    "--learn",
+    join(stateTmp, "learn.sqlite"),
+    "--sources",
+    join(stateTmp, "sources.sqlite"),
     "--budget-ms",
     String(budgetMs),
   ];
@@ -252,9 +260,17 @@ async function startServer(
   let baseUrl = "";
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
+    const remaining = deadline - Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const readRes = await Promise.race([
+      reader.read(),
+      new Promise<{ value: undefined; done: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ value: undefined, done: true }), Math.max(remaining, 0));
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (readRes.done || !readRes.value) break;
+    buf += dec.decode(readRes.value, { stream: true });
     const m = buf.match(/listening on (http:\/\/[^\s]+)/);
     if (m) {
       baseUrl = m[1]!;
@@ -262,8 +278,13 @@ async function startServer(
     }
   }
   if (!baseUrl) {
+    try {
+      await reader.cancel();
+    } catch {}
     reader.releaseLock();
     proc.kill();
+    await proc.exited;
+    rmSync(stateTmp, { recursive: true, force: true });
     throw new Error(`magnet serve failed to start:\n${buf}`);
   }
   void (async () => {
@@ -281,6 +302,7 @@ async function startServer(
     stop: async () => {
       proc.kill();
       await proc.exited;
+      rmSync(stateTmp, { recursive: true, force: true });
     },
   };
 }
@@ -434,6 +456,7 @@ async function runMagnetPass(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: q.query, k, fetch: fetchPages }),
+        signal: AbortSignal.timeout(120_000),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       payload = await resp.json();
@@ -871,10 +894,11 @@ async function main() {
         `| ${s.label} | ${(s["hit@1"] * 100).toFixed(1)}% | ${formatCI(s["hit@5"], s["hit@5_ci"], true)} | ${s["mrr@5"].toFixed(3)} | ${formatCI(s["ndcg@5"], s["ndcg@5_ci"])} | ${(s["domain_hit@5"] * 100).toFixed(1)}% | ${s.p50_ms.toFixed(0)} / ${s.p95_ms.toFixed(0)} / ${s.p99_ms.toFixed(0)} | ${s.qps.toFixed(1)} | $${s.cost_usd.toFixed(4)} ($${s.cost_per_1k.toFixed(2)}) |`,
       );
     }
-    if (allRows.magnet && (allRows.deepseek || allRows.linkup)) {
+    if (allRows.magnet && (allRows.deepseek || allRows.linkup || allRows.brave)) {
       lines.push("", "### Paired Query Comparison", "| Pair | Hit@5 W/T/L | nDCG@5 W/T/L |", "|---|---|---|");
       if (allRows.deepseek) lines.push(pairedComparisonMarkdown("magnet", allRows.magnet, "deepseek", allRows.deepseek));
       if (allRows.linkup) lines.push(pairedComparisonMarkdown("magnet", allRows.magnet, "linkup", allRows.linkup));
+      if (allRows.brave) lines.push(pairedComparisonMarkdown("magnet", allRows.magnet, "brave", allRows.brave));
     }
     const qrels = await loadOpenQrels();
     lines.push("", openWebMarkdown(allRows, qrels, k));

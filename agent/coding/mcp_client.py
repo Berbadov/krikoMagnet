@@ -39,6 +39,7 @@ class MagnetMCP:
         self._proc: subprocess.Popen | None = None
         self._pending: dict[int, queue.Queue] = {}
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._next_id = 0
 
     # --- process and framing -------------------------------------------------------------
@@ -61,17 +62,21 @@ class MagnetMCP:
             errors="replace",
             bufsize=1,
         )
-        threading.Thread(target=self._read_loop, daemon=True).start()
-        init = self._request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL,
-                "capabilities": {},
-                "clientInfo": {"name": "kriko-coder", "version": "0.1"},
-            },
-        )
-        self.server_info = init.get("serverInfo", {})
-        self._notify("notifications/initialized")
+        try:
+            threading.Thread(target=self._read_loop, daemon=True).start()
+            init = self._request(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL,
+                    "capabilities": {},
+                    "clientInfo": {"name": "kriko-coder", "version": "0.1"},
+                },
+            )
+            self.server_info = init.get("serverInfo", {})
+            self._notify("notifications/initialized")
+        except Exception:
+            self.close()
+            raise
         return self
 
     def _read_loop(self) -> None:
@@ -101,10 +106,11 @@ class MagnetMCP:
                 waiter.put({"error": {"message": "magnet mcp closed the connection"}})
 
     def _send(self, payload: dict) -> None:
-        if not self._proc or not self._proc.stdin or self._proc.poll() is not None:
-            raise MCPError("magnet mcp is not running")
-        self._proc.stdin.write(json.dumps(payload) + "\n")
-        self._proc.stdin.flush()
+        with self._write_lock:
+            if not self._proc or not self._proc.stdin or self._proc.poll() is not None:
+                raise MCPError("magnet mcp is not running")
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
 
     def _notify(self, method: str) -> None:
         self._send({"jsonrpc": "2.0", "method": method})

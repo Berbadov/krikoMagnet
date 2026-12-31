@@ -312,7 +312,7 @@ class Harness:
                     if fetches > self.max_fetches:
                         log.append({"tool": name, "capped": True, "url": url})
                         msgs.append({"role": "assistant", "content": visible[:call.start()].strip()})
-                        msgs.append({"role": "tool", "content": "You have read enough pages. Write the code for the "
+                        msgs.append({"role": "user", "content": "You have read enough pages. Write the code for the "
                                      "task now, in one ```python block."})
                         continue
                     t0 = time.time()
@@ -328,7 +328,7 @@ class Harness:
                     if finds > self.max_finds:
                         log.append({"tool": name, "capped": True, "description": args.get("description", "")})
                         msgs.append({"role": "assistant", "content": visible[:call.start()].strip()})
-                        msgs.append({"role": "tool", "content": "You have listed enough names. Write the code for "
+                        msgs.append({"role": "user", "content": "You have listed enough names. Write the code for "
                                      "the task now, in one ```python block."})
                         continue
                     t0 = time.time()
@@ -349,7 +349,7 @@ class Harness:
                 elif name == "check_code":
                     code = extract_code(args.get("code", ""), p) or code
                     result = self.check(p, args.get("code", ""))
-                    log.append({"tool": name, "ok": result.startswith("No problems"), "result": result[:300]})
+                    log.append({"tool": name, "ok": result.startswith("Syntax, imports"), "result": result[:300]})
                 else:
                     result = f"Unknown function `{name}`. Available: search_docs, fetch_page, find_api, check_code."
                     log.append({"tool": name})
