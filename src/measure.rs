@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -327,7 +327,15 @@ fn section_length_cv(clean_md: &str) -> f64 {
     var.sqrt() / mu
 }
 
+static ARTICLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("article").unwrap());
+static MAIN_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("main").unwrap());
+static BODY_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("body").unwrap());
+
 pub fn measure_page(url: &str, html: &str, status: Option<u16>) -> PageShape {
+    measure_page_with_text(url, html, status).0
+}
+
+pub fn measure_page_with_text(url: &str, html: &str, status: Option<u16>) -> (PageShape, String) {
     let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -340,7 +348,6 @@ pub fn measure_page(url: &str, html: &str, status: Option<u16>) -> PageShape {
     let verdict = classify_fetch(status, &status_tag, clean_chars, &clean_md).to_string();
 
     let doc = Html::parse_document(html);
-    let root_sel = Selector::parse("article, main, body").unwrap();
     let p_sel = Selector::parse("p").unwrap();
     let h_sel = Selector::parse("h1, h2, h3, h4").unwrap();
     let li_sel = Selector::parse("li").unwrap();
@@ -356,7 +363,12 @@ pub fn measure_page(url: &str, html: &str, status: Option<u16>) -> PageShape {
     let mut aff_links = 0usize;
     let mut block_counts = [0usize; 6]; // p, h, li, table, code, quote
 
-    if let Some(root) = doc.select(&root_sel).next() {
+    let root = doc
+        .select(&ARTICLE_SEL)
+        .next()
+        .or_else(|| doc.select(&MAIN_SEL).next())
+        .or_else(|| doc.select(&BODY_SEL).next());
+    if let Some(root) = root {
         for node in root.descendants() {
             if let Some(txt) = node.value().as_text() {
                 let inside_skip = node.ancestors().any(|a| {
@@ -453,27 +465,30 @@ pub fn measure_page(url: &str, html: &str, status: Option<u16>) -> PageShape {
         }
     }
 
-    PageShape {
-        url: url.to_string(),
-        host,
-        verdict,
-        clean_chars,
-        visible_chars,
-        yield_ratio,
-        block_entropy,
-        structured_ratio,
-        section_cv: section_length_cv(&clean_md),
-        sentence_burstiness: sentence_burstiness(&prose),
-        zlib_ratio: zlib_compress_ratio(&prose),
-        mattr: mattr_score(&tokens, 50),
-        trigram_repeat: trigram_repeat_ratio(&tokens),
-        specificity,
-        link_density,
-        affiliate_ratio,
-        heading_count,
-        list_count,
-        shingles,
-    }
+    (
+        PageShape {
+            url: url.to_string(),
+            host,
+            verdict,
+            clean_chars,
+            visible_chars,
+            yield_ratio,
+            block_entropy,
+            structured_ratio,
+            section_cv: section_length_cv(&clean_md),
+            sentence_burstiness: sentence_burstiness(&prose),
+            zlib_ratio: zlib_compress_ratio(&prose),
+            mattr: mattr_score(&tokens, 50),
+            trigram_repeat: trigram_repeat_ratio(&tokens),
+            specificity,
+            link_density,
+            affiliate_ratio,
+            heading_count,
+            list_count,
+            shingles,
+        },
+        clean_md,
+    )
 }
 
 fn median_of(vals: &[f64]) -> f64 {
@@ -708,6 +723,7 @@ pub fn calibrate_from_cache(
 ) -> Result<(GoldenBaseline, Vec<PosteriorEstimate>), String> {
     let conn =
         Connection::open(cache_path).map_err(|e| format!("open {}: {e}", cache_path.display()))?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 30000;");
     let mut stmt = conn
         .prepare(
             "SELECT url, headers, body FROM http_cache
@@ -846,13 +862,10 @@ pub async fn measure_urls_sequential_with_sample(
             };
             pages.push(p);
         } else {
-            let page = measure_page(url, &res.text, res.status);
-            if sample_prose.len() < 4000 && page.verdict == "success" {
-                let txt = extract_text(&res.text, Some(url), SOFT_MIN_CHARS);
-                if !txt.is_empty() {
-                    sample_prose.push(' ');
-                    sample_prose.extend(txt.chars().take(1200));
-                }
+            let (page, txt) = measure_page_with_text(url, &res.text, res.status);
+            if sample_prose.len() < 4000 && page.verdict == "success" && !txt.is_empty() {
+                sample_prose.push(' ');
+                sample_prose.extend(txt.chars().take(1200));
             }
             pages.push(page);
         }
@@ -961,5 +974,19 @@ mod tests {
         );
         assert!(g_est.p_golden > 0.70, "golden p={}", g_est.p_golden);
         assert!(s_est.p_golden < 0.35, "slop p={}", s_est.p_golden);
+    }
+
+    #[test]
+    fn prefers_article_over_body_when_measuring() {
+        let html = r#"<html><body>
+            <div><h1>Outer Shell Heading</h1><ul><li>Shell item</li></ul></div>
+            <article>
+                <h2>Article Heading</h2>
+                <p>The boiler reports fault F28 when ignition fails after three attempts. Check gas supply pressure and condensate trap clearance carefully.</p>
+            </article>
+        </body></html>"#;
+        let shape = measure_page("https://example.test/f28", html, Some(200));
+        assert_eq!(shape.heading_count, 1);
+        assert_eq!(shape.list_count, 0);
     }
 }

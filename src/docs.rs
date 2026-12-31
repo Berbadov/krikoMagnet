@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Number, Value};
 
+const MAX_JS_DEPTH: usize = 64;
+
 /// Sphinx emits JS literals with bare keys, so `serde_json` cannot parse them.
 pub fn parse_js_literal(src: &str) -> Option<Value> {
     let mut p = Js {
         b: src.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = p.value()?;
     Some(v)
@@ -19,6 +22,7 @@ pub fn parse_js_literal(src: &str) -> Option<Value> {
 struct Js<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Js<'_> {
@@ -32,6 +36,9 @@ impl Js<'_> {
         self.b.get(self.i).copied()
     }
     fn value(&mut self) -> Option<Value> {
+        if self.depth >= MAX_JS_DEPTH {
+            return None;
+        }
         match self.peek()? {
             b'{' => self.object(),
             b'[' => self.array(),
@@ -53,56 +60,66 @@ impl Js<'_> {
     }
     fn object(&mut self) -> Option<Value> {
         self.i += 1;
-        let mut m = Map::new();
-        loop {
-            match self.peek()? {
-                b'}' => {
-                    self.i += 1;
-                    return Some(Value::Object(m));
-                }
-                b',' => self.i += 1,
-                b'"' | b'\'' => {
-                    let k = self.string()?;
-                    self.colon()?;
-                    m.insert(k, self.value()?);
-                }
-                _ => {
-                    let start = self.i;
-                    while self.i < self.b.len() {
-                        let c = self.b[self.i];
-                        if c == b':' || (c as char).is_ascii_whitespace() {
-                            break;
-                        }
+        self.depth += 1;
+        let res = (|| {
+            let mut m = Map::new();
+            loop {
+                match self.peek()? {
+                    b'}' => {
                         self.i += 1;
+                        return Some(Value::Object(m));
                     }
-                    let k = std::str::from_utf8(&self.b[start..self.i])
-                        .ok()?
-                        .to_string();
-                    if k.is_empty() {
-                        return None;
+                    b',' => self.i += 1,
+                    b'"' | b'\'' => {
+                        let k = self.string()?;
+                        self.colon()?;
+                        m.insert(k, self.value()?);
                     }
-                    self.colon()?;
-                    m.insert(k, self.value()?);
+                    _ => {
+                        let start = self.i;
+                        while self.i < self.b.len() {
+                            let c = self.b[self.i];
+                            if c == b':' || (c as char).is_ascii_whitespace() {
+                                break;
+                            }
+                            self.i += 1;
+                        }
+                        let k = std::str::from_utf8(&self.b[start..self.i])
+                            .ok()?
+                            .to_string();
+                        if k.is_empty() {
+                            return None;
+                        }
+                        self.colon()?;
+                        m.insert(k, self.value()?);
+                    }
                 }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
     fn colon(&mut self) -> Option<()> {
         (self.peek()? == b':').then(|| self.i += 1)
     }
     fn array(&mut self) -> Option<Value> {
         self.i += 1;
-        let mut out = Vec::new();
-        loop {
-            match self.peek()? {
-                b']' => {
-                    self.i += 1;
-                    return Some(Value::Array(out));
+        self.depth += 1;
+        let res = (|| {
+            let mut out = Vec::new();
+            loop {
+                match self.peek()? {
+                    b']' => {
+                        self.i += 1;
+                        return Some(Value::Array(out));
+                    }
+                    b',' => self.i += 1,
+                    _ => out.push(self.value()?),
                 }
-                b',' => self.i += 1,
-                _ => out.push(self.value()?),
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
     fn string(&mut self) -> Option<String> {
         let q = self.b[self.i];
@@ -126,13 +143,20 @@ impl Js<'_> {
                 b'r' => out.push(b'\r'),
                 b'b' | b'f' => {}
                 b'u' => {
-                    let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
-                    self.i += 4;
+                    let end = self.i.checked_add(4)?;
+                    let hex = std::str::from_utf8(self.b.get(self.i..end)?).ok()?;
+                    self.i = end;
                     let mut cp = u32::from_str_radix(hex, 16).ok()?;
-                    if (0xD800..0xDC00).contains(&cp) && self.b[self.i..].starts_with(b"\\u") {
-                        let lo = std::str::from_utf8(self.b.get(self.i + 2..self.i + 6)?).ok()?;
-                        let lo = u32::from_str_radix(lo, 16).ok()?;
-                        self.i += 6;
+                    if (0xD800..0xDC00).contains(&cp)
+                        && self.b.get(self.i..).is_some_and(|r| r.starts_with(b"\\u"))
+                        && let Some(lo_start) = self.i.checked_add(2)
+                        && let Some(lo_end) = self.i.checked_add(6)
+                        && let Some(lo_bytes) = self.b.get(lo_start..lo_end)
+                        && let Ok(lo_str) = std::str::from_utf8(lo_bytes)
+                        && let Ok(lo) = u32::from_str_radix(lo_str, 16)
+                        && (0xDC00..=0xDFFF).contains(&lo)
+                    {
+                        self.i = lo_end;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     }
                     let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
@@ -214,12 +238,16 @@ impl DocsIndex {
             return None;
         }
         let titles = str_list(&v["titles"]);
+        let n_docs = docnames.len();
         let map = |key: &str| -> HashMap<String, Vec<usize>> {
             v[key]
                 .as_object()
                 .map(|o| {
                     o.iter()
-                        .map(|(k, d)| (k.to_lowercase(), doc_list(d)))
+                        .map(|(k, d)| {
+                            let docs = doc_list(d).into_iter().filter(|&id| id < n_docs).collect();
+                            (k.to_lowercase(), docs)
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -414,9 +442,11 @@ impl DocsIndex {
         }
         let wanted: Vec<String> = dotted.iter().map(|d| fold_name(d)).collect();
         for (&d, &s) in &doc_score {
+            let Some(docname) = self.docnames.get(d) else {
+                continue;
+            };
             let cov = coverage.get(&d).copied().unwrap_or(0) as f64;
             let mut score = (s * 0.5 + 0.8 * cov) * self.len_norm(d);
-            let docname = &self.docnames[d];
             let base = fold_name(
                 docname
                     .rsplit('/')
@@ -489,12 +519,14 @@ impl DocsIndex {
         self.titles
             .get(d)
             .cloned()
-            .unwrap_or_else(|| self.docnames[d].clone())
+            .or_else(|| self.docnames.get(d).cloned())
+            .unwrap_or_default()
     }
 
     fn page_url(&self, d: usize, link: &str) -> String {
+        let docname = self.docnames.get(d).map(String::as_str).unwrap_or("");
         link.replace("{root}", &self.root)
-            .replace("{docname}", &self.docnames[d])
+            .replace("{docname}", docname)
     }
 }
 
@@ -855,5 +887,53 @@ mod tests {
         assert!(
             !looks_like_version("abc") && looks_like_version("2.0.0") && looks_like_version("1.13")
         );
+    }
+
+    #[test]
+    fn bounds_checks_oob_doc_ids() {
+        let js = r#"Search.setIndex({docnames:["only"],objects:{},objnames:{},terms:{alpha:[0,999]},titles:["Only"],titleterms:{beta:50}})"#;
+        let idx = DocsIndex::parse(js, "https://example.test/").unwrap();
+        assert_eq!(idx.terms.get("alpha").unwrap(), &vec![0]);
+        assert!(idx.titleterms.get("beta").unwrap().is_empty());
+        let hits = idx.search(
+            &["alpha".into(), "beta".into()],
+            &[],
+            5,
+            "{root}{docname}.html",
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Only");
+        assert_eq!(idx.title(999), "");
+        assert_eq!(
+            idx.page_url(999, "{root}{docname}.html"),
+            "https://example.test/.html"
+        );
+    }
+
+    #[test]
+    fn handles_bad_and_valid_surrogate_pairs_without_underflow() {
+        let v = parse_js_literal(r#"{"bad":"\uD800\u0041","ok":"\uD83D\uDE00","tail":"\uD800"}"#)
+            .unwrap();
+        assert_eq!(v["bad"].as_str(), Some("\u{FFFD}A"));
+        assert_eq!(v["ok"].as_str(), Some("😀"));
+        assert_eq!(v["tail"].as_str(), Some("\u{FFFD}"));
+    }
+
+    #[test]
+    fn caps_js_nesting_depth() {
+        let shallow = format!("{}{}", "[".repeat(10), "]".repeat(10));
+        assert!(parse_js_literal(&shallow).is_some());
+        let deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JS_DEPTH + 5),
+            "]".repeat(MAX_JS_DEPTH + 5)
+        );
+        assert!(parse_js_literal(&deep).is_none());
+        let deep_obj = format!(
+            "{}{}",
+            "{\"a\":".repeat(MAX_JS_DEPTH + 5),
+            "}".repeat(MAX_JS_DEPTH + 5)
+        );
+        assert!(parse_js_literal(&deep_obj).is_none());
     }
 }

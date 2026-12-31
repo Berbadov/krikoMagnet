@@ -47,6 +47,41 @@ static JSON_PROSE_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid json prose regex")
 });
+static MAIN_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("main").unwrap());
+static ARTICLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("article").unwrap());
+static BODY_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("body").unwrap());
+
+const MAX_PROSE_CHUNKS: usize = 128;
+
+struct ProseChunk {
+    text: String,
+    lower: String,
+    grams: HashSet<u64>,
+}
+
+fn fourgram_hashes(lower: &str) -> HashSet<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() < 8 {
+        return HashSet::new();
+    }
+    words
+        .windows(4)
+        .map(|w| {
+            let mut h = DefaultHasher::new();
+            w[0].hash(&mut h);
+            0u8.hash(&mut h);
+            w[1].hash(&mut h);
+            0u8.hash(&mut h);
+            w[2].hash(&mut h);
+            0u8.hash(&mut h);
+            w[3].hash(&mut h);
+            h.finish()
+        })
+        .collect()
+}
 
 fn sentence_count(text: &str) -> usize {
     let bytes = text.as_bytes();
@@ -101,45 +136,49 @@ fn accept_prose_snippet(s: &str) -> Option<String> {
     Some(cleaned)
 }
 
-fn push_unique_prose(cleaned: String, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn push_unique_prose(cleaned: String, seen: &mut HashSet<String>, out: &mut Vec<ProseChunk>) {
+    if out.len() >= MAX_PROSE_CHUNKS {
+        return;
+    }
     let key = cleaned.to_lowercase();
     if !seen.insert(key.clone()) {
         return;
     }
-    if out.iter().any(|existing| {
-        let ex_low = existing.to_lowercase();
-        ex_low.contains(&key) || key.contains(&ex_low)
-    }) {
+    if out
+        .iter()
+        .any(|existing| existing.lower.contains(&key) || key.contains(&existing.lower))
+    {
         return;
     }
     // Check the 4-word overlap. Overlapping JSON summary, blurb and meta strings would inflate `trigram_repeat`.
-    let words: Vec<&str> = key.split_whitespace().collect();
-    if words.len() >= 8 {
-        let cur_grams: HashSet<(&str, &str, &str, &str)> =
-            words.windows(4).map(|w| (w[0], w[1], w[2], w[3])).collect();
-        if !cur_grams.is_empty() {
-            for prev in out.iter() {
-                let prev_low = prev.to_lowercase();
-                let p_words: Vec<&str> = prev_low.split_whitespace().collect();
-                if p_words.len() >= 8 {
-                    let overlap = p_words
-                        .windows(4)
-                        .filter(|w| cur_grams.contains(&(w[0], w[1], w[2], w[3])))
-                        .count();
-                    if overlap * 2 >= cur_grams.len() {
-                        return;
-                    }
+    let grams = fourgram_hashes(&key);
+    if !grams.is_empty() {
+        for prev in out.iter() {
+            if !prev.grams.is_empty() {
+                let overlap = prev.grams.intersection(&grams).count();
+                if overlap * 2 >= grams.len() {
+                    return;
                 }
             }
         }
     }
-    out.push(cleaned);
+    out.push(ProseChunk {
+        text: cleaned,
+        lower: key,
+        grams,
+    });
 }
 
-fn collect_json_value_prose(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn collect_json_value_prose(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<ProseChunk>) {
+    if out.len() >= MAX_PROSE_CHUNKS {
+        return;
+    }
     match val {
         Value::Object(map) => {
             for (k, v) in map {
+                if out.len() >= MAX_PROSE_CHUNKS {
+                    return;
+                }
                 let k_low = k.to_lowercase();
                 if PROSE_JSON_KEYS
                     .iter()
@@ -154,6 +193,9 @@ fn collect_json_value_prose(val: &Value, seen: &mut HashSet<String>, out: &mut V
         }
         Value::Array(arr) => {
             for item in arr {
+                if out.len() >= MAX_PROSE_CHUNKS {
+                    return;
+                }
                 collect_json_value_prose(item, seen, out);
             }
         }
@@ -161,12 +203,18 @@ fn collect_json_value_prose(val: &Value, seen: &mut HashSet<String>, out: &mut V
     }
 }
 
-fn extract_from_json_blob(blob: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn extract_from_json_blob(blob: &str, seen: &mut HashSet<String>, out: &mut Vec<ProseChunk>) {
+    if out.len() >= MAX_PROSE_CHUNKS {
+        return;
+    }
     if let Ok(val) = serde_json::from_str::<Value>(blob.trim()) {
         collect_json_value_prose(&val, seen, out);
         return;
     }
     for cap in JSON_PROSE_KV_RE.captures_iter(blob) {
+        if out.len() >= MAX_PROSE_CHUNKS {
+            return;
+        }
         if let Some(raw_val) = cap.get(2) {
             if raw_val.as_str().len() < 45 || raw_val.as_str().len() > 6000 {
                 continue;
@@ -190,6 +238,9 @@ fn extract_structured_prose(doc: &Html) -> String {
         r#"script[type="application/ld+json"], script#__NEXT_DATA__, script[type="application/json"]"#,
     ) {
         for el in doc.select(&script_sel) {
+            if chunks.len() >= MAX_PROSE_CHUNKS {
+                break;
+            }
             let text: String = el.text().collect();
             if text.len() > 60 {
                 extract_from_json_blob(&text, &mut seen, &mut chunks);
@@ -198,8 +249,13 @@ fn extract_structured_prose(doc: &Html) -> String {
     }
 
     // `scraper` already decodes `&quot;` in attribute values.
-    if let Ok(all_sel) = Selector::parse("*") {
+    if chunks.len() < MAX_PROSE_CHUNKS
+        && let Ok(all_sel) = Selector::parse("*")
+    {
         for el in doc.select(&all_sel) {
+            if chunks.len() >= MAX_PROSE_CHUNKS {
+                break;
+            }
             for (_name, attr_val) in el.value().attrs() {
                 if attr_val.len() >= 80 && attr_val.contains('{') && attr_val.contains(':') {
                     extract_from_json_blob(attr_val, &mut seen, &mut chunks);
@@ -208,10 +264,14 @@ fn extract_structured_prose(doc: &Html) -> String {
         }
     }
 
-    if chunks.iter().map(|s| s.len()).sum::<usize>() < SOFT_MIN_CHARS
+    if chunks.len() < MAX_PROSE_CHUNKS
+        && chunks.iter().map(|s| s.text.len()).sum::<usize>() < SOFT_MIN_CHARS
         && let Ok(script_sel) = Selector::parse("script:not([src])")
     {
         for el in doc.select(&script_sel) {
+            if chunks.len() >= MAX_PROSE_CHUNKS {
+                break;
+            }
             let text: String = el.text().collect();
             if text.len() >= 120 && text.len() <= 400_000 {
                 extract_from_json_blob(&text, &mut seen, &mut chunks);
@@ -219,7 +279,51 @@ fn extract_structured_prose(doc: &Html) -> String {
         }
     }
 
-    chunks.join("\n\n")
+    chunks
+        .into_iter()
+        .map(|c| c.text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn fallback_body_text(doc: &Html) -> String {
+    let root = doc
+        .select(&MAIN_SEL)
+        .next()
+        .or_else(|| doc.select(&ARTICLE_SEL).next())
+        .or_else(|| doc.select(&BODY_SEL).next());
+    let mut fallback = String::new();
+    if let Some(root) = root {
+        for node in root.descendants() {
+            if let Some(txt) = node.value().as_text() {
+                let inside_skip = node.ancestors().any(|a| {
+                    matches!(
+                        a.value().as_element().map(|e| e.name()),
+                        Some(
+                            "script"
+                                | "style"
+                                | "noscript"
+                                | "svg"
+                                | "nav"
+                                | "footer"
+                                | "header"
+                                | "aside"
+                        )
+                    )
+                });
+                if !inside_skip {
+                    let s = txt.trim();
+                    if !s.is_empty() {
+                        if !fallback.is_empty() {
+                            fallback.push(' ');
+                        }
+                        fallback.push_str(s);
+                    }
+                }
+            }
+        }
+    }
+    fallback.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn extract_text(html: &str, url: Option<&str>, min_chars: usize) -> String {
@@ -260,41 +364,7 @@ pub fn extract_text(html: &str, url: Option<&str>, min_chars: usize) -> String {
     }
 
     let doc = Html::parse_document(html);
-    let body_sel = Selector::parse("main, article, body").ok();
-    let mut fallback = String::new();
-    if let Some(sel) = body_sel
-        && let Some(root) = doc.select(&sel).next()
-    {
-        for node in root.descendants() {
-            if let Some(txt) = node.value().as_text() {
-                let inside_skip = node.ancestors().any(|a| {
-                    matches!(
-                        a.value().as_element().map(|e| e.name()),
-                        Some(
-                            "script"
-                                | "style"
-                                | "noscript"
-                                | "svg"
-                                | "nav"
-                                | "footer"
-                                | "header"
-                                | "aside"
-                        )
-                    )
-                });
-                if !inside_skip {
-                    let s = txt.trim();
-                    if !s.is_empty() {
-                        if !fallback.is_empty() {
-                            fallback.push(' ');
-                        }
-                        fallback.push_str(s);
-                    }
-                }
-            }
-        }
-    }
-    let fallback = fallback.split_whitespace().collect::<Vec<_>>().join(" ");
+    let fallback = fallback_body_text(&doc);
     if sentence_count(&fallback) > sentence_count(&best)
         || (sentence_count(&fallback) == sentence_count(&best) && fallback.len() > best.len())
     {
@@ -423,5 +493,42 @@ mod tests {
             </body></html>"#;
         let out = extract_text(html, Some("https://example.com/test"), SOFT_MIN_CHARS);
         assert!(out.contains("5,000-hour burn-in protocol"), "got: {out}");
+    }
+
+    #[test]
+    fn prefers_article_over_body_in_fallback_extraction() {
+        let html = r#"<html><body>
+            <div>Outer sidebar menu boilerplate repeated everywhere across the whole website navigation shell.</div>
+            <article>
+                <p>The boiler reports fault F28 when ignition fails after three attempts. Check gas supply pressure and condensate trap clearance carefully.</p>
+                <p>Clean the ionization electrode gently with non-abrasive cloth before replacing the control board. Measure flame current during startup.</p>
+            </article>
+        </body></html>"#;
+        let doc = Html::parse_document(html);
+        let root = doc
+            .select(&MAIN_SEL)
+            .next()
+            .or_else(|| doc.select(&ARTICLE_SEL).next())
+            .or_else(|| doc.select(&BODY_SEL).next())
+            .unwrap();
+        assert_eq!(root.value().name(), "article");
+        let fb = fallback_body_text(&doc);
+        assert!(fb.contains("fault F28"), "got: {fb}");
+        assert!(!fb.contains("Outer sidebar menu boilerplate"), "got: {fb}");
+        let out = extract_text(html, Some("https://example.com/f28"), SOFT_MIN_CHARS);
+        assert!(out.contains("fault F28"), "got: {out}");
+    }
+
+    #[test]
+    fn caps_structured_prose_chunks() {
+        let mut seen = HashSet::new();
+        let mut chunks = Vec::new();
+        for i in 0..(MAX_PROSE_CHUNKS + 40) {
+            let s = format!(
+                "Measurement entry {i} recorded distinct voltage {i}00 mV and temperature {i}2 C across channel beta_{i} during testing."
+            );
+            push_unique_prose(s, &mut seen, &mut chunks);
+        }
+        assert_eq!(chunks.len(), MAX_PROSE_CHUNKS);
     }
 }
